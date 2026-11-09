@@ -1,0 +1,25 @@
+[tools]
+node = "26"
+pnpm = "11.28"
+
+[tasks.build]
+description = "Compile the plugin to main.js"
+run = "pnpm exec tsc"
+
+[tasks.dev]
+description = "Compile and rebuild on changes"
+run = "pnpm exec tsc --watch"
+
+[tasks.install]
+description = "Install the plugin into an Obsidian vault"
+depends = ["build"]
+usage = '''
+arg "<vault>" help="Path to the Obsidian vault"
+'''
+run = """
+set -eu
+dest="${usage_vault?}/.obsidian/plugins/selective-sync"
+mkdir -p "$dest"
+cp manifest.json main.js "$dest"
+echo "installed to $dest"
+"""

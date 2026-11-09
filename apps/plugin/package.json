@@ -1,0 +1,11 @@
+{
+  "name": "selective-sync-plugin",
+  "version": "0.1.0",
+  "description": "Selective Sync plugin for Obsidian",
+  "private": true,
+  "main": "main.js",
+  "devDependencies": {
+    "obsidian": "1.14.4",
+    "typescript": "7.0.2"
+  }
+}
