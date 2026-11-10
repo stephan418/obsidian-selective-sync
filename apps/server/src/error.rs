@@ -44,6 +44,11 @@ impl ApiError {
         ApiError::simple(Status::Unauthorized, "forbidden")
     }
 
+    /// 401 for missing/invalid bearer tokens (independent of OPAQUE login).
+    pub fn unauthorized() -> ApiError {
+        ApiError::simple(Status::Unauthorized, "unauthorized")
+    }
+
     pub fn not_found() -> ApiError {
         ApiError::simple(Status::NotFound, "not-found")
     }

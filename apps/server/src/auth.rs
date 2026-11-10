@@ -1,7 +1,5 @@
 use std::time::Instant;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256, Sha512};
 
 use opaque_ke::ciphersuite::CipherSuite;
@@ -13,6 +11,7 @@ use opaque_ke::{
 use rocket::State;
 
 use crate::error::{ApiError, ApiResult};
+use crate::session::{b64_decode as b64_decode_opt, b64_encode};
 use crate::state::AppState;
 use crate::store;
 
@@ -27,24 +26,8 @@ impl CipherSuite for Suite {
     type Ksf = opaque_ke::argon2::Argon2<'static>;
 }
 
-pub fn b64_encode(bytes: &[u8]) -> String {
-    STANDARD.encode(bytes)
-}
-
 pub fn b64_decode(raw: &str) -> ApiResult<Vec<u8>> {
-    STANDARD
-        .decode(raw)
-        .map_err(|_| ApiError::bad_request_with("invalid base64"))
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push(HEX[usize::from(b >> 4)] as char);
-        out.push(HEX[usize::from(b & 0x0f)] as char);
-    }
-    out
+    b64_decode_opt(raw).ok_or_else(|| ApiError::bad_request_with("invalid base64"))
 }
 
 /// Load OPAQUE long-term server key material: env override if
@@ -360,27 +343,11 @@ pub async fn login_finish(
 
     let _ = result.session_key;
 
-    // Mint: random 256-bit token; only SHA-256(token) is kept in memory.
-    let mut token = [0u8; 32];
+    // Mint: random 256-bit token; only SHA-256(token) is stored, and the
+    // session cache persists it under the same lock.
+    let token = state.sessions.mint().await?;
 
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut token);
-
-    let token_b64 = b64_encode(&token);
-
-    let hash = hex_encode(&Sha256::digest(token));
-
-    let expiry = Instant::now() + state.session_ttl;
-
-    {
-        let mut sessions = state.sessions.lock().await;
-        let now = Instant::now();
-        sessions.retain(|_, expiry| *expiry > now);
-        sessions.insert(hash, expiry);
-    }
-
-    Ok(rocket::serde::json::Json(LoginFinishResponseBody {
-        token: token_b64,
-    }))
+    Ok(rocket::serde::json::Json(LoginFinishResponseBody { token }))
 }
 
 #[cfg(test)]
@@ -399,6 +366,8 @@ mod tests {
     const USERNAME: &str = "alice";
     const SERVER_ID: &str = "http://test.server";
     const REG_TOKEN: &str = "bootstrap-secret-token";
+
+    use crate::session::hex_encode;
 
     fn test_config(label: &str) -> Config {
         let dir = std::env::temp_dir().join(format!(
@@ -619,22 +588,20 @@ mod tests {
         let raw = b64_decode(token).expect("token b64");
         assert_eq!(raw.len(), 32, "256-bit token");
 
-        // Only the hashed token is cached, never the token itself.
+        // The session cache stores only SHA-256(token), keyed in hex; the
+        // raw token never appears on disk (sessions.json).
         let state = client.rocket().state::<crate::state::AppState>().unwrap();
-        let sessions = state.sessions.lock().await;
-        assert_eq!(sessions.len(), 1, "one hashed session cached");
-
-        assert!(
-            sessions.keys().all(|k| k != token),
-            "cache stores sha256, not the token"
-        );
-
-        let sha_expected = hex_encode(&Sha256::digest(&raw));
-
-        assert!(
-            sessions.contains_key(&sha_expected),
-            "cache key is sha256(token)"
-        );
+        let on_disk = String::from_utf8(
+            state
+                .store
+                .get(store::KEY_SESSIONS)
+                .await
+                .expect("sessions.json on disk")
+                .to_vec(),
+        )
+        .expect("utf8");
+        assert!(!on_disk.contains(token), "token never at rest");
+        assert!(on_disk.contains(&hex_encode(&Sha256::digest(&raw))));
     }
 
     #[tokio::test]
@@ -831,5 +798,126 @@ mod tests {
         let retry: u64 = retry.parse().expect("Retry-After is seconds");
 
         assert!((1..=30).contains(&retry), "bounded by the refill period");
+    }
+
+    /// GET a bearer-protected route with a given Authorization header.
+    async fn authorized_get(
+        client: &Client,
+        uri: &str,
+        bearer: Option<&str>,
+    ) -> (u16, rocket::serde::json::Value) {
+        let mut request = client.get(uri);
+
+        if let Some(token) = bearer {
+            request = request.header(rocket::http::Header::new(
+                "Authorization",
+                format!("Bearer {token}"),
+            ));
+        }
+
+        let response = request.dispatch().await;
+        let status = response.status().code;
+
+        let json = response
+            .into_json()
+            .await
+            .unwrap_or(rocket::serde::json::Value::Null);
+
+        (status, json)
+    }
+
+    /// POST a bearer-protected route with a given Authorization header.
+    async fn authorized_post(client: &Client, uri: &str, bearer: Option<&str>) -> u16 {
+        let mut request = client.post(uri);
+
+        if let Some(token) = bearer {
+            request = request.header(rocket::http::Header::new(
+                "Authorization",
+                format!("Bearer {token}"),
+            ));
+        }
+
+        let response = request.dispatch().await;
+        response.status().code
+    }
+
+    #[tokio::test]
+    async fn whoami_and_logout_manage_the_session_lifecycle() {
+        let client = test_client("session-lifecycle").await;
+
+        register_as(&client, PASSWORD, Some(USERNAME))
+            .await
+            .expect("registration");
+
+        let (handle, ke3) = login_transcript(&client, PASSWORD, Some(USERNAME))
+            .await
+            .expect("login transcript");
+
+        let (status, json) = finish_login(&client, &handle, &ke3).await;
+        assert_eq!(status, 200);
+
+        let token = json["token"].as_str().expect("token").to_string();
+
+        // whoami: bearer guard accepts and reports the single username.
+        let (status, body) = authorized_get(&client, "/api/whoami", Some(&token)).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["username"], USERNAME);
+
+        // No header, malformed header, and an unknown token all get 401.
+        let (status, json) = authorized_get(&client, "/api/whoami", None).await;
+        assert_eq!(status, 401);
+        assert_eq!(json["error"], "unauthorized");
+
+        let (status, _) = authorized_get(&client, "/api/whoami", Some("definitely-unknown")).await;
+        assert_eq!(status, 401);
+
+        // The guard's header parsing is strict: Basic/malformed -> 401.
+        let response = client
+            .get("/api/whoami")
+            .header(rocket::http::Header::new(
+                "Authorization",
+                "Basic dXNlcjpwYXNz",
+            ))
+            .dispatch()
+            .await;
+        assert_eq!(response.status().code, 401);
+
+        // logout revokes; reuse of the token is refused afterwards.
+        let status = authorized_post(&client, "/api/auth/logout", Some(&token)).await;
+        assert_eq!(status, 204);
+
+        let (status, json) = authorized_get(&client, "/api/whoami", Some(&token)).await;
+        assert_eq!(status, 401, "revoked token must not verify");
+        assert_eq!(json["error"], "unauthorized");
+
+        let status = authorized_post(&client, "/api/auth/logout", Some(&token)).await;
+        assert_eq!(status, 401, "logout with a revoked token is refused");
+    }
+
+    #[tokio::test]
+    async fn expired_sessions_are_refused() {
+        let mut cfg = test_config("expired-session");
+        cfg.session_ttl_days = 0; // zero TTL: already expired at mint
+
+        let client = Client::tracked(crate::build_rocket(cfg).await)
+            .await
+            .expect("rocket");
+
+        register_as(&client, PASSWORD, Some(USERNAME))
+            .await
+            .expect("registration");
+
+        let (handle, ke3) = login_transcript(&client, PASSWORD, Some(USERNAME))
+            .await
+            .expect("login transcript");
+
+        let (status, json) = finish_login(&client, &handle, &ke3).await;
+        assert_eq!(status, 200, "mint succeeds; expiry is later");
+
+        let token = json["token"].as_str().expect("token");
+
+        let (status, json) = authorized_get(&client, "/api/whoami", Some(token)).await;
+        assert_eq!(status, 401, "expired token must be refused");
+        assert_eq!(json["error"], "unauthorized");
     }
 }
