@@ -13,6 +13,7 @@ its milestones (M1+).
 ```sh
 mise install   # once: rust 1.99.1, node 26 (interop harness later)
 mise run test  # cargo test
+mise run lint  # clippy (pedantic, enforced via [lints.clippy] in Cargo.toml)
 mise run run   # start the server on 0.0.0.0:8420
 ```
 

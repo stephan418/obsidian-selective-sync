@@ -14,6 +14,10 @@ run = "cargo check"
 description = "Run the test suite"
 run = "cargo test"
 
+[tasks.lint]
+description = "Clippy linting (pedantic)"
+run = "cargo clippy --all-targets"
+
 [tasks.run]
 description = "Run the server (HOST/PORT env, defaults 0.0.0.0:8420)"
 run = "cargo run"
