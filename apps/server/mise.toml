@@ -1,3 +1,19 @@
 [tools]
 node = "26"
 rust = "1.99.1"
+
+[tasks.build]
+description = "Compile the server (debug)"
+run = "cargo build"
+
+[tasks.check]
+description = "Type-check without emitting a binary"
+run = "cargo check"
+
+[tasks.test]
+description = "Run the test suite"
+run = "cargo test"
+
+[tasks.run]
+description = "Run the server (HOST/PORT env, defaults 0.0.0.0:8420)"
+run = "cargo run"
