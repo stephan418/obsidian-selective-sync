@@ -1,0 +1,7 @@
+# rustfmt pins. Note: rustfmt has no option to *generate* the project's
+# vertical-spacing style (a blank line after every multi-line statement);
+# it preserves the blank lines it finds, so the style is authored by hand
+# and guarded by `mise run fmt` (cargo fmt --check), which fails the moment
+# the tree drifts from the written style.
+edition = "2024"
+max_width = 100

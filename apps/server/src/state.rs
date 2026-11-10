@@ -53,6 +53,7 @@ impl AppState {
                 "note: OPAQUE server setup loaded/generated in storage; for production prefer SYNC_OPAQUE_SERVER_SETUP from a secret manager"
             );
         }
+
         let server_setup =
             auth::ensure_server_setup(&store, cfg.server_setup_b64.as_deref()).await?;
 

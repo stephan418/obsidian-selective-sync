@@ -611,8 +611,10 @@ mod tests {
         let (handle, ke3) = login_transcript(&client, PASSWORD, Some(USERNAME))
             .await
             .expect("login transcript");
+
         let (status, json) = finish_login(&client, &handle, &ke3).await;
         assert_eq!(status, 200, "KE3 must verify");
+
         let token = json["token"].as_str().expect("token");
         let raw = b64_decode(token).expect("token b64");
         assert_eq!(raw.len(), 32, "256-bit token");
@@ -621,11 +623,14 @@ mod tests {
         let state = client.rocket().state::<crate::state::AppState>().unwrap();
         let sessions = state.sessions.lock().await;
         assert_eq!(sessions.len(), 1, "one hashed session cached");
+
         assert!(
             sessions.keys().all(|k| k != token),
             "cache stores sha256, not the token"
         );
+
         let sha_expected = hex_encode(&Sha256::digest(&raw));
+
         assert!(
             sessions.contains_key(&sha_expected),
             "cache key is sha256(token)"
@@ -635,13 +640,16 @@ mod tests {
     #[tokio::test]
     async fn login_before_registration_is_rejected() {
         let client = test_client("login-before-register").await;
+
         let start = ClientLogin::<Suite>::start(&mut OsRng, PASSWORD).unwrap();
+
         let (status, json) = post_json(
             &client,
             "/api/auth/login",
             &serde_json::json!({ "request": b64_encode(&start.message.serialize()) }),
         )
         .await;
+
         assert_eq!(status, 403);
         assert_eq!(json["error"], "not-registered");
     }
@@ -649,12 +657,15 @@ mod tests {
     #[tokio::test]
     async fn second_registration_is_rejected() {
         let client = test_client("second-registration").await;
+
         register_as(&client, PASSWORD, Some(USERNAME))
             .await
             .expect("first registration");
+
         let err = register_as(&client, PASSWORD, Some(USERNAME))
             .await
             .expect_err("second registration must fail");
+
         assert_eq!(err.0, 403, "registration is locked after the first");
     }
 
@@ -694,12 +705,15 @@ mod tests {
     #[tokio::test]
     async fn tampered_ke3_is_rejected_401() {
         let client = test_client("tampered-ke3").await;
+
         register_as(&client, PASSWORD, Some(USERNAME))
             .await
             .unwrap();
+
         let (handle, mut ke3) = login_transcript(&client, PASSWORD, Some(USERNAME))
             .await
             .expect("login transcript");
+
         let last = ke3.len() - 1;
         ke3[last] ^= 0xff;
 
@@ -714,17 +728,20 @@ mod tests {
         // username; the server binds SYNC_USERNAME into every login, so the
         // KE3 confirmation must fail - the single-username rule enforced.
         let client = test_client("wrong-username").await;
+
         register_as(&client, PASSWORD, Some("mallory"))
             .await
             .expect("protocol accepts the enrollment itself");
 
         let transcript = login_transcript(&client, PASSWORD, Some("mallory")).await;
+
         // A client-side finish failure (identities are bound into the
         // envelope) already proves it; otherwise the server must reject
         // the KE3.
         let Ok((handle, ke3)) = transcript else {
             return;
         };
+
         let (status, json) = finish_login(&client, &handle, &ke3).await;
         assert_eq!(status, 401, "login under a foreign username must be denied");
         assert_eq!(json["error"], "forbidden");
@@ -750,6 +767,7 @@ mod tests {
             Some("wrong-token".to_string()),
         )
         .await;
+
         assert_eq!(status, 403);
         assert_eq!(json["error"], "bad-registration-token");
 
@@ -761,6 +779,7 @@ mod tests {
             None,
         )
         .await;
+
         assert_eq!(status, 403);
         assert_eq!(json["error"], "bad-registration-token");
 
@@ -773,12 +792,14 @@ mod tests {
             Some(REG_TOKEN.to_string()),
         )
         .await;
+
         assert_eq!(status, 200);
     }
 
     #[tokio::test]
     async fn every_login_charges_the_global_bucket() {
         let client = test_client("reserve-model").await;
+
         register_as(&client, PASSWORD, Some(USERNAME))
             .await
             .unwrap();
@@ -786,8 +807,10 @@ mod tests {
         // The reserve model: five KE1 issues drain the burst, the sixth is
         // refused - regardless of what happens on the finish side.
         let mut last_retry: Option<String> = None;
+
         for i in 0..6 {
             let fresh = ClientLogin::<Suite>::start(&mut OsRng, PASSWORD).unwrap();
+
             let (status, json, retry_after) = post_register_raw(
                 &client,
                 "/api/auth/login",
@@ -803,8 +826,10 @@ mod tests {
                 last_retry = retry_after;
             }
         }
+
         let retry = last_retry.expect("Retry-After header present");
         let retry: u64 = retry.parse().expect("Retry-After is seconds");
+
         assert!((1..=30).contains(&retry), "bounded by the refill period");
     }
 }

@@ -18,6 +18,10 @@ run = "cargo test"
 description = "Clippy linting (pedantic)"
 run = "cargo clippy --all-targets"
 
+[tasks.fmt]
+description = "Check formatting (rustfmt preserves the project's vertical spacing)"
+run = "cargo fmt --all -- --check"
+
 [tasks.run]
-description = "Run the server (HOST/PORT env, defaults 0.0.0.0:8420)"
+description = "Run the server (HOST/PORT/SYNC_USERNAME env; aborts without SYNC_USERNAME)"
 run = "cargo run"
