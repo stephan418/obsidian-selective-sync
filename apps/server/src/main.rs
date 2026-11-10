@@ -1,6 +1,7 @@
 mod auth;
 mod config;
 mod error;
+mod session;
 mod state;
 mod store;
 mod throttle;
@@ -31,13 +32,15 @@ async fn build_rocket(cfg: config::Config) -> rocket::Rocket<rocket::Build> {
     rocket::custom(config::launch_figment(&cfg))
         .manage(app)
         .mount("/", routes![index])
+        .mount("/api", routes![session::whoami])
         .mount(
             "/api/auth",
             routes![
                 auth::register,
                 auth::register_finish,
                 auth::login,
-                auth::login_finish
+                auth::login_finish,
+                session::logout,
             ],
         )
 }
