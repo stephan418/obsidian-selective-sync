@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-
 # cargo-chef stages (plan -> cook) keep the compiled dependency tree in a
 # cached Docker layer that only invalidates when Cargo.toml/Cargo.lock change.
 # The toolchain is musl-native (rust:alpine), matching the musl runtime below.

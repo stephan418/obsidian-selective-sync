@@ -1,0 +1,810 @@
+use std::time::Instant;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use sha2::{Digest, Sha256, Sha512};
+
+use opaque_ke::ciphersuite::CipherSuite;
+use opaque_ke::key_exchange::tripledh::TripleDh;
+use opaque_ke::{
+    CredentialFinalization, CredentialRequest, Identifiers, RegistrationRequest,
+    RegistrationUpload, ServerLogin, ServerLoginParameters, ServerRegistration,
+};
+use rocket::State;
+
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+use crate::store;
+
+/// OPAQUE-ristretto255-SHA-512 suite, Argon2id KSF. The KSF type exists
+/// for suite parity only - the server never executes it; password
+/// stretching happens client-side, inside the blinded handshake values.
+pub struct Suite;
+
+impl CipherSuite for Suite {
+    type OprfCs = opaque_ke::Ristretto255;
+    type KeyExchange = TripleDh<opaque_ke::Ristretto255, Sha512>;
+    type Ksf = opaque_ke::argon2::Argon2<'static>;
+}
+
+pub fn b64_encode(bytes: &[u8]) -> String {
+    STANDARD.encode(bytes)
+}
+
+pub fn b64_decode(raw: &str) -> ApiResult<Vec<u8>> {
+    STANDARD
+        .decode(raw)
+        .map_err(|_| ApiError::bad_request_with("invalid base64"))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 0x0f)] as char);
+    }
+    out
+}
+
+/// Load OPAQUE long-term server key material: env override if
+/// set, else the stored object, else generate once and create-lock it.
+/// If another instance won the create race, load the winner's setup.
+pub async fn ensure_server_setup(
+    store: &store::Store,
+    override_b64: Option<&str>,
+) -> ApiResult<opaque_ke::ServerSetup<Suite>> {
+    if let Some(raw) = override_b64 {
+        let bytes = b64_decode(raw)?;
+        return opaque_ke::ServerSetup::<Suite>::deserialize(&bytes)
+            .map_err(|e| ApiError::internal(&format!("invalid SYNC_OPAQUE_SERVER_SETUP: {e}")));
+    }
+
+    match store.get(store::KEY_SERVER_SETUP).await {
+        Ok(bytes) => opaque_ke::ServerSetup::<Suite>::deserialize(&bytes)
+            .map_err(|e| ApiError::internal(&format!("stored server_setup.bin is corrupt: {e}"))),
+
+        Err(object_store::Error::NotFound { .. }) => {
+            let setup = opaque_ke::ServerSetup::<Suite>::new(&mut rand::rngs::OsRng);
+            let serialized = setup.serialize();
+
+            match store
+                .put_create(store::KEY_SERVER_SETUP, serialized.to_vec())
+                .await
+            {
+                Ok(()) => Ok(setup),
+
+                // A concurrent boot generated first: adopt the winner's
+                // key material instead of erroring out.
+                Err(object_store::Error::AlreadyExists { .. }) => {
+                    let bytes = store.get(store::KEY_SERVER_SETUP).await?;
+                    opaque_ke::ServerSetup::<Suite>::deserialize(&bytes).map_err(|e| {
+                        ApiError::internal(&format!("stored server_setup.bin is corrupt: {e}"))
+                    })
+                }
+
+                Err(other) => Err(ApiError::from(other)),
+            }
+        }
+
+        Err(other) => Err(ApiError::from(other)),
+    }
+}
+
+// --- wire bodies -------------------------------------------------------------------
+
+#[derive(rocket::serde::Deserialize)]
+pub struct RegisterBody {
+    pub request: String,
+}
+
+#[derive(rocket::serde::Serialize)]
+pub struct RegisterResponseBody {
+    pub response: String,
+}
+
+#[derive(rocket::serde::Deserialize)]
+pub struct RegisterFinishBody {
+    pub upload: String,
+}
+
+#[derive(rocket::serde::Deserialize)]
+pub struct LoginBody {
+    pub request: String,
+}
+
+#[derive(rocket::serde::Serialize)]
+pub struct LoginResponseBody {
+    pub response: String,
+    pub handle: String,
+}
+
+#[derive(rocket::serde::Deserialize)]
+pub struct LoginFinishBody {
+    pub handle: String,
+    pub request: String,
+}
+
+#[derive(rocket::serde::Serialize)]
+pub struct LoginFinishResponseBody {
+    pub token: String,
+}
+
+// --- handlers ---------------------------------------------------------------------
+
+/// Request guard: the raw `X-Registration-Token` header, if presented.
+pub struct PresentedRegistrationToken(pub Option<String>);
+
+#[rocket::async_trait]
+impl<'r> rocket::request::FromRequest<'r> for PresentedRegistrationToken {
+    type Error = std::convert::Infallible;
+
+    async fn from_request(
+        req: &'r rocket::Request<'_>,
+    ) -> rocket::request::Outcome<Self, Self::Error> {
+        rocket::request::Outcome::Success(PresentedRegistrationToken(
+            req.headers()
+                .get_one("X-Registration-Token")
+                .map(str::to_string),
+        ))
+    }
+}
+
+/// Constant-time comparison of the bootstrap secret against the presented
+/// header value (equal-length SHA-256 digests folded into one diff byte).
+fn registration_token_ok(presented: Option<&str>, expected: &str) -> bool {
+    let Some(provided) = presented else {
+        return false;
+    };
+
+    let a = Sha256::digest(provided.as_bytes());
+    let b = Sha256::digest(expected.as_bytes());
+    let mut diff = 0u8;
+
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+
+    diff == 0
+}
+
+/// Registration message 1: blinded request -> registration response.
+/// Served only while no credential record exists, and only with the
+/// bootstrap secret (X-Registration-Token): without it, registration would
+/// be first-come-first-served on a fresh deployment. The OPRF key material
+/// derives under the single allowed username (`SYNC_USERNAME`), so the
+/// enrollment is bound to that name.
+#[rocket::post("/register", data = "<body>")]
+pub async fn register(
+    state: &State<AppState>,
+    token: PresentedRegistrationToken,
+    body: rocket::serde::json::Json<RegisterBody>,
+) -> ApiResult<rocket::serde::json::Json<RegisterResponseBody>> {
+    if !registration_token_ok(token.0.as_deref(), &state.registration_token) {
+        return Err(ApiError::bad_registration_token());
+    }
+
+    if state.store.exists(store::KEY_CREDENTIAL).await? {
+        return Err(ApiError::registered());
+    }
+
+    let msg = RegistrationRequest::<Suite>::deserialize(&b64_decode(&body.request)?)
+        .map_err(|e| ApiError::bad_request_with(&format!("invalid registration request: {e}")))?;
+
+    let result =
+        ServerRegistration::<Suite>::start(&state.server_setup, msg, state.username.as_bytes())
+            .map_err(|e| ApiError::internal(&format!("registration start failed: {e}")))?;
+
+    let response = result.message.serialize();
+
+    Ok(rocket::serde::json::Json(RegisterResponseBody {
+        response: b64_encode(&response),
+    }))
+}
+
+/// Registration message 3: upload the envelope record. The create-only
+/// store write decides any registration race; the loser gets 403.
+#[rocket::post("/register/finish", data = "<body>")]
+pub async fn register_finish(
+    state: &State<AppState>,
+    token: PresentedRegistrationToken,
+    body: rocket::serde::json::Json<RegisterFinishBody>,
+) -> ApiResult<rocket::response::status::NoContent> {
+    if !registration_token_ok(token.0.as_deref(), &state.registration_token) {
+        return Err(ApiError::bad_registration_token());
+    }
+
+    if state.store.exists(store::KEY_CREDENTIAL).await? {
+        return Err(ApiError::registered());
+    }
+
+    let upload = RegistrationUpload::<Suite>::deserialize(&b64_decode(&body.upload)?)
+        .map_err(|e| ApiError::bad_request_with(&format!("invalid registration upload: {e}")))?;
+
+    let record = ServerRegistration::<Suite>::finish(upload);
+
+    match state
+        .store
+        .put_create(store::KEY_CREDENTIAL, record.serialize().to_vec())
+        .await
+    {
+        Ok(()) => Ok(rocket::response::status::NoContent),
+        // Another bootstrap (or a racing instance) owns the credential:
+        // explicit, not a blanket From conversion.
+        Err(object_store::Error::AlreadyExists { .. }) => Err(ApiError::registered()),
+        Err(other) => Err(ApiError::from(other)),
+    }
+}
+
+/// Login message 1: KE1 -> KE2 plus a one-shot handle for message 3.
+///
+/// The reserve model: every call reserves a token from one
+/// global GCRA bucket before any work happens. In OPAQUE the client tests
+/// each password guess locally, right after unblinding the OPRF output and
+/// recovering the envelope, so every KE1 -> KE2 exchange is one online
+/// guess - charged up front, atomically, with no failure accounting to
+/// race or lag behind abuse (governor's GCRA `check` is the atomic
+/// check-and-record).
+#[rocket::post("/login", data = "<body>")]
+pub async fn login(
+    state: &State<AppState>,
+    body: rocket::serde::json::Json<LoginBody>,
+) -> ApiResult<rocket::serde::json::Json<LoginResponseBody>> {
+    if let Err(wait) = state.limiter.begin() {
+        return Err(ApiError::throttled(wait.as_secs().max(1)));
+    }
+
+    let credential = match state.store.get(store::KEY_CREDENTIAL).await {
+        Ok(bytes) => bytes,
+        Err(object_store::Error::NotFound { .. }) => return Err(ApiError::not_registered()),
+        Err(other) => return Err(ApiError::from(other)),
+    };
+
+    let password_file = ServerRegistration::<Suite>::deserialize(&credential)
+        .map_err(|e| ApiError::internal(&format!("stored credential.bin is corrupt: {e}")))?;
+
+    let ke1 = CredentialRequest::<Suite>::deserialize(&b64_decode(&body.request)?)
+        .map_err(|e| ApiError::bad_request_with(&format!("invalid KE1: {e}")))?;
+
+    let params = ServerLoginParameters {
+        context: None,
+        identifiers: Identifiers {
+            client: Some(state.username.as_bytes()),
+            server: Some(state.server_id.as_bytes()),
+        },
+    };
+
+    let start = ServerLogin::<Suite>::start(
+        &mut rand::rngs::OsRng,
+        &state.server_setup,
+        Some(password_file),
+        ke1,
+        state.username.as_bytes(),
+        params,
+    )
+    .map_err(|e| ApiError::internal(&format!("login start failed: {e}")))?;
+
+    // One-shot handle; the map stays pruned for age and size on every
+    // entry (memory hygiene only - no failure bookkeeping in the reserve
+    // model: the token was charged when the KE1 arrived).
+    let mut handle_bytes = [0u8; 16];
+
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut handle_bytes);
+
+    let handle = b64_encode(&handle_bytes);
+
+    {
+        let mut handshakes = state.handshakes.lock().await;
+        let now = Instant::now();
+        handshakes.retain(|_, (_, created)| now.duration_since(*created) < state.handle_ttl);
+        while handshakes.len() >= crate::state::HANDLE_MAP_CAP {
+            let victim = handshakes
+                .iter()
+                .min_by_key(|(_, (_, created))| created)
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(k) => {
+                    handshakes.remove(&k);
+                }
+                None => break,
+            }
+        }
+        handshakes.insert(handle.clone(), (start.state, now));
+    }
+
+    let ke2 = start.message.serialize();
+
+    Ok(rocket::serde::json::Json(LoginResponseBody {
+        response: b64_encode(&ke2),
+        handle,
+    }))
+}
+
+/// Login message 3: KE3 key confirmation. Success mints a session token;
+/// a failed KE3 answers 401. Neither touches the limiter - the guess was
+/// already paid for at KE1 time.
+#[rocket::post("/login/finish", data = "<body>")]
+pub async fn login_finish(
+    state: &State<AppState>,
+    body: rocket::serde::json::Json<LoginFinishBody>,
+) -> ApiResult<rocket::serde::json::Json<LoginFinishResponseBody>> {
+    let handshake = {
+        let mut handshakes = state.handshakes.lock().await;
+        handshakes.remove(&body.handle)
+    };
+
+    let login_state = match handshake {
+        Some((login_state, created)) => {
+            if Instant::now().duration_since(created) >= state.handle_ttl {
+                return Err(ApiError::bad_handle());
+            }
+            login_state
+        }
+        None => return Err(ApiError::bad_handle()),
+    };
+
+    let ke3 = CredentialFinalization::<Suite>::deserialize(&b64_decode(&body.request)?)
+        .map_err(|e| ApiError::bad_request_with(&format!("invalid KE3: {e}")))?;
+
+    let params = ServerLoginParameters {
+        context: None,
+        identifiers: Identifiers {
+            client: Some(state.username.as_bytes()),
+            server: Some(state.server_id.as_bytes()),
+        },
+    };
+
+    let result = login_state
+        .finish(ke3, params)
+        .map_err(|_: opaque_ke::errors::ProtocolError| ApiError::forbidden())?;
+
+    let _ = result.session_key;
+
+    // Mint: random 256-bit token; only SHA-256(token) is kept in memory.
+    let mut token = [0u8; 32];
+
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut token);
+
+    let token_b64 = b64_encode(&token);
+
+    let hash = hex_encode(&Sha256::digest(token));
+
+    let expiry = Instant::now() + state.session_ttl;
+
+    {
+        let mut sessions = state.sessions.lock().await;
+        let now = Instant::now();
+        sessions.retain(|_, expiry| *expiry > now);
+        sessions.insert(hash, expiry);
+    }
+
+    Ok(rocket::serde::json::Json(LoginFinishResponseBody {
+        token: token_b64,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, StorageConfig};
+
+    use opaque_ke::{
+        ClientLogin, ClientLoginFinishParameters, ClientRegistration,
+        ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
+    };
+    use rand::rngs::OsRng;
+    use rocket::local::asynchronous::Client;
+
+    const PASSWORD: &[u8] = b"correct horse battery staple";
+    const USERNAME: &str = "alice";
+    const SERVER_ID: &str = "http://test.server";
+    const REG_TOKEN: &str = "bootstrap-secret-token";
+
+    fn test_config(label: &str) -> Config {
+        let dir = std::env::temp_dir().join(format!(
+            "selective-sync-auth-{}-{label}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        Config {
+            host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port: 0,
+            storage: StorageConfig::Local { data_dir: dir },
+            username: USERNAME.to_string(),
+            server_id: SERVER_ID.to_string(),
+            server_setup_b64: None,
+            session_ttl_days: 30,
+            registration_token: REG_TOKEN.to_string(),
+            handle_ttl: std::time::Duration::from_secs(60),
+        }
+    }
+
+    async fn test_client(label: &str) -> Client {
+        Client::tracked(crate::build_rocket(test_config(label)).await)
+            .await
+            .expect("valid rocket")
+    }
+
+    async fn get_json(client: &Client, uri: &str) -> rocket::serde::json::Value {
+        let response = client.get(uri).dispatch().await;
+        response.into_json().await.expect("json body")
+    }
+
+    async fn post_json(
+        client: &Client,
+        uri: &str,
+        body: &rocket::serde::json::Value,
+    ) -> (u16, rocket::serde::json::Value) {
+        post_json_token(client, uri, body, Some(REG_TOKEN.to_string())).await
+    }
+
+    /// Like `post_json`, but with an explicit (possibly wrong) registration
+    /// bootstrap token and response headers captured for assertions.
+    async fn post_register_raw(
+        client: &Client,
+        uri: &str,
+        body: &rocket::serde::json::Value,
+        token: Option<String>,
+    ) -> (u16, rocket::serde::json::Value, Option<String>) {
+        let mut request = client
+            .post(uri)
+            .header(rocket::http::ContentType::JSON)
+            .body(serde_json::to_string(body).unwrap());
+
+        if let Some(token) = token {
+            request = request.header(rocket::http::Header::new("X-Registration-Token", token));
+        }
+
+        let response = request.dispatch().await;
+        let status = response.status().code;
+
+        let retry_after = response
+            .headers()
+            .get_one("Retry-After")
+            .map(str::to_string);
+
+        let json = response
+            .into_json()
+            .await
+            .unwrap_or(rocket::serde::json::Value::Null);
+
+        (status, json, retry_after)
+    }
+
+    async fn post_json_token(
+        client: &Client,
+        uri: &str,
+        body: &rocket::serde::json::Value,
+        token: Option<String>,
+    ) -> (u16, rocket::serde::json::Value) {
+        let (status, json, _) = post_register_raw(client, uri, body, token).await;
+        (status, json)
+    }
+
+    /// Complete a client-side registration against the app.
+    async fn register_as(
+        client: &Client,
+        password: &[u8],
+        client_identity: Option<&str>,
+    ) -> Result<(), (u16, String)> {
+        let start = ClientRegistration::<Suite>::start(&mut OsRng, password)
+            .expect("client registration start");
+
+        let (status, json) = post_json(
+            client,
+            "/api/auth/register",
+            &serde_json::json!({ "request": b64_encode(&start.message.serialize()) }),
+        )
+        .await;
+
+        if status != 200 {
+            return Err((status, json["error"].as_str().unwrap_or("?").to_string()));
+        }
+
+        let response = RegistrationResponse::<Suite>::deserialize(
+            &b64_decode(json["response"].as_str().unwrap()).unwrap(),
+        )
+        .expect("registration response decode");
+
+        let identifiers = Identifiers {
+            client: client_identity.map(str::as_bytes),
+            server: Some(SERVER_ID.as_bytes()),
+        };
+
+        let finish = start
+            .state
+            .finish(
+                &mut OsRng,
+                password,
+                response,
+                ClientRegistrationFinishParameters::new(identifiers, None),
+            )
+            .expect("client registration finish");
+
+        let (status, json) = post_json(
+            client,
+            "/api/auth/register/finish",
+            &serde_json::json!({ "upload": b64_encode(&finish.message.serialize()) }),
+        )
+        .await;
+
+        if status != 204 {
+            return Err((status, json["error"].as_str().unwrap_or("?").to_string()));
+        }
+        Ok(())
+    }
+
+    /// Drive a client-side login up to (and including) KE3.
+    async fn login_transcript(
+        client: &Client,
+        password: &[u8],
+        client_identity: Option<&str>,
+    ) -> Result<(String, Vec<u8>), (u16, String)> {
+        let start = ClientLogin::<Suite>::start(&mut OsRng, password).expect("client login start");
+
+        let (status, json) = post_json(
+            client,
+            "/api/auth/login",
+            &serde_json::json!({ "request": b64_encode(&start.message.serialize()) }),
+        )
+        .await;
+
+        if status != 200 {
+            return Err((status, json["error"].as_str().unwrap_or("?").to_string()));
+        }
+
+        let response = CredentialResponse::<Suite>::deserialize(
+            &b64_decode(json["response"].as_str().unwrap()).unwrap(),
+        )
+        .expect("KE2 decode");
+
+        let identifiers = Identifiers {
+            client: client_identity.map(str::as_bytes),
+            server: Some(SERVER_ID.as_bytes()),
+        };
+
+        let finish = start.state.finish(
+            &mut OsRng,
+            password,
+            response,
+            ClientLoginFinishParameters {
+                context: None,
+                identifiers,
+                ksf: None,
+            },
+        );
+
+        let Ok(finish) = finish else {
+            return Err((0, "client-side-finish".to_string()));
+        };
+
+        let handle = json["handle"].as_str().unwrap().to_string();
+        Ok((handle, finish.message.serialize().to_vec()))
+    }
+
+    async fn finish_login(
+        client: &Client,
+        handle: &str,
+        ke3: &[u8],
+    ) -> (u16, rocket::serde::json::Value) {
+        post_json(
+            client,
+            "/api/auth/login/finish",
+            &serde_json::json!({ "handle": handle, "request": b64_encode(ke3) }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn full_flow_registration_login_token() {
+        let client = test_client("full").await;
+
+        // Placeholder route reports the deployment.
+        let index = get_json(&client, "/").await;
+        assert_eq!(index["service"], "selective-sync-server");
+        assert_eq!(index["storage"], "local");
+
+        register_as(&client, PASSWORD, Some(USERNAME))
+            .await
+            .expect("registration flow");
+
+        let (handle, ke3) = login_transcript(&client, PASSWORD, Some(USERNAME))
+            .await
+            .expect("login transcript");
+        let (status, json) = finish_login(&client, &handle, &ke3).await;
+        assert_eq!(status, 200, "KE3 must verify");
+        let token = json["token"].as_str().expect("token");
+        let raw = b64_decode(token).expect("token b64");
+        assert_eq!(raw.len(), 32, "256-bit token");
+
+        // Only the hashed token is cached, never the token itself.
+        let state = client.rocket().state::<crate::state::AppState>().unwrap();
+        let sessions = state.sessions.lock().await;
+        assert_eq!(sessions.len(), 1, "one hashed session cached");
+        assert!(
+            sessions.keys().all(|k| k != token),
+            "cache stores sha256, not the token"
+        );
+        let sha_expected = hex_encode(&Sha256::digest(&raw));
+        assert!(
+            sessions.contains_key(&sha_expected),
+            "cache key is sha256(token)"
+        );
+    }
+
+    #[tokio::test]
+    async fn login_before_registration_is_rejected() {
+        let client = test_client("login-before-register").await;
+        let start = ClientLogin::<Suite>::start(&mut OsRng, PASSWORD).unwrap();
+        let (status, json) = post_json(
+            &client,
+            "/api/auth/login",
+            &serde_json::json!({ "request": b64_encode(&start.message.serialize()) }),
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_eq!(json["error"], "not-registered");
+    }
+
+    #[tokio::test]
+    async fn second_registration_is_rejected() {
+        let client = test_client("second-registration").await;
+        register_as(&client, PASSWORD, Some(USERNAME))
+            .await
+            .expect("first registration");
+        let err = register_as(&client, PASSWORD, Some(USERNAME))
+            .await
+            .expect_err("second registration must fail");
+        assert_eq!(err.0, 403, "registration is locked after the first");
+    }
+
+    #[tokio::test]
+    async fn unknown_handle_is_rejected() {
+        let client = test_client("unknown-handle").await;
+
+        register_as(&client, PASSWORD, Some(USERNAME))
+            .await
+            .unwrap();
+
+        let (status, json) = finish_login(&client, "definitely-not-a-handle", b"garbage").await;
+        assert_eq!(status, 400);
+        assert_eq!(json["error"], "bad-handle");
+    }
+
+    #[tokio::test]
+    async fn handle_is_one_shot() {
+        let client = test_client("one-shot-handle").await;
+
+        register_as(&client, PASSWORD, Some(USERNAME))
+            .await
+            .unwrap();
+
+        let (handle, ke3) = login_transcript(&client, PASSWORD, Some(USERNAME))
+            .await
+            .expect("login transcript");
+
+        let (status, _) = finish_login(&client, &handle, &ke3).await;
+        assert_eq!(status, 200, "first finish verifies");
+
+        let (status, json) = finish_login(&client, &handle, &ke3).await;
+        assert_eq!(status, 400, "handle cannot be reused");
+        assert_eq!(json["error"], "bad-handle");
+    }
+
+    #[tokio::test]
+    async fn tampered_ke3_is_rejected_401() {
+        let client = test_client("tampered-ke3").await;
+        register_as(&client, PASSWORD, Some(USERNAME))
+            .await
+            .unwrap();
+        let (handle, mut ke3) = login_transcript(&client, PASSWORD, Some(USERNAME))
+            .await
+            .expect("login transcript");
+        let last = ke3.len() - 1;
+        ke3[last] ^= 0xff;
+
+        let (status, json) = finish_login(&client, &handle, &ke3).await;
+        assert_eq!(status, 401, "key confirmation must fail");
+        assert_eq!(json["error"], "forbidden");
+    }
+
+    #[tokio::test]
+    async fn login_under_a_foreign_username_is_rejected() {
+        // Register with a client identity that is not the env-configured
+        // username; the server binds SYNC_USERNAME into every login, so the
+        // KE3 confirmation must fail - the single-username rule enforced.
+        let client = test_client("wrong-username").await;
+        register_as(&client, PASSWORD, Some("mallory"))
+            .await
+            .expect("protocol accepts the enrollment itself");
+
+        let transcript = login_transcript(&client, PASSWORD, Some("mallory")).await;
+        // A client-side finish failure (identities are bound into the
+        // envelope) already proves it; otherwise the server must reject
+        // the KE3.
+        let Ok((handle, ke3)) = transcript else {
+            return;
+        };
+        let (status, json) = finish_login(&client, &handle, &ke3).await;
+        assert_eq!(status, 401, "login under a foreign username must be denied");
+        assert_eq!(json["error"], "forbidden");
+    }
+
+    #[tokio::test]
+    async fn registration_requires_the_bootstrap_token() {
+        let client = test_client("registration-token").await;
+
+        let start = ClientRegistration::<Suite>::start(&mut OsRng, PASSWORD).expect("client start");
+        let body = serde_json::json!({ "request": b64_encode(&start.message.serialize()) });
+
+        // No token at all.
+        let (status, json, _) = post_register_raw(&client, "/api/auth/register", &body, None).await;
+        assert_eq!(status, 403, "registration without the token must be denied");
+        assert_eq!(json["error"], "bad-registration-token");
+
+        // Wrong token.
+        let (status, json, _) = post_register_raw(
+            &client,
+            "/api/auth/register",
+            &body,
+            Some("wrong-token".to_string()),
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_eq!(json["error"], "bad-registration-token");
+
+        // Same gate on the upload route.
+        let (status, json, _) = post_register_raw(
+            &client,
+            "/api/auth/register/finish",
+            &serde_json::json!({ "upload": b64_encode(&[0u8; 8]) }),
+            None,
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_eq!(json["error"], "bad-registration-token");
+
+        // With the right token the flow proceeds (later steps of the same
+        // flow are covered by register_as + the happy-path test).
+        let (status, _, _) = post_register_raw(
+            &client,
+            "/api/auth/register",
+            &body,
+            Some(REG_TOKEN.to_string()),
+        )
+        .await;
+        assert_eq!(status, 200);
+    }
+
+    #[tokio::test]
+    async fn every_login_charges_the_global_bucket() {
+        let client = test_client("reserve-model").await;
+        register_as(&client, PASSWORD, Some(USERNAME))
+            .await
+            .unwrap();
+
+        // The reserve model: five KE1 issues drain the burst, the sixth is
+        // refused - regardless of what happens on the finish side.
+        let mut last_retry: Option<String> = None;
+        for i in 0..6 {
+            let fresh = ClientLogin::<Suite>::start(&mut OsRng, PASSWORD).unwrap();
+            let (status, json, retry_after) = post_register_raw(
+                &client,
+                "/api/auth/login",
+                &serde_json::json!({ "request": b64_encode(&fresh.message.serialize()) }),
+                None,
+            )
+            .await;
+            if i <= 4 {
+                assert_eq!(status, 200, "within the burst");
+            } else {
+                assert_eq!(status, 429, "burst exhausted");
+                assert_eq!(json["error"], "throttled");
+                last_retry = retry_after;
+            }
+        }
+        let retry = last_retry.expect("Retry-After header present");
+        let retry: u64 = retry.parse().expect("Retry-After is seconds");
+        assert!((1..=30).contains(&retry), "bounded by the refill period");
+    }
+}

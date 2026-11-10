@@ -9,8 +9,8 @@ use object_store::{
 
 use crate::config::StorageConfig;
 
-/// The only keys this server owns (plan.md §6). Consumed by the contract
-/// routes from M1 onwards.
+/// The only keys this server owns. Consumed by the contract
+/// routes as they land.
 #[allow(dead_code)]
 pub const KEY_SERVER_SETUP: &str = "server_setup.bin";
 #[allow(dead_code)]
@@ -20,13 +20,13 @@ pub const KEY_SESSIONS: &str = "sessions.json";
 #[allow(dead_code)]
 pub const KEY_MANIFEST: &str = "manifest.json";
 
-/// Blob object key: `blobs/<fileId>`. Consumed by the files routes from M3.
+/// Blob object key: `blobs/<fileId>`. Consumed by the files routes.
 #[allow(dead_code)]
 pub fn blob_key(id: &str) -> Path {
     Path::from(format!("blobs/{id}"))
 }
 
-/// Env-selected backend (plan §7). Exactly two, forever.
+/// Env-selected backend. Exactly two, forever.
 enum Backend {
     Local(LocalFileSystem),
     S3(AmazonS3),
@@ -34,14 +34,17 @@ enum Backend {
 
 pub struct Store {
     backend: Backend,
-    // Serializes the local backend's check-then-write CAS: object_store's
-    // LocalFileSystem does not implement PutMode::Update (NotImplemented as
-    // of 0.14.2), so the local arm of put_update verifies the stored ETag
-    // and overwrites under this lock - correct in this single-process
-    // server (plan §8). The S3 arm uses native If-Match conditionals.
+    // Serializes the local backend's check-then-write CAS (LocalFileSystem
+    // rejects PutMode::Update with NotImplemented in 0.14.x, so put_update
+    // compares ETags and overwrites under this lock; the S3 arm uses native
+    // If-Match conditionals). Consumed by the manifest commit route.
+    #[allow(dead_code)]
     update_lock: tokio::sync::Mutex<()>,
 }
 
+// Most helpers are consumed by the files and manifest routes;
+// until then the dead-code analysis must look the other way.
+#[allow(dead_code)]
 impl Store {
     pub fn init(cfg: &StorageConfig) -> Result<Store, Error> {
         match cfg {
@@ -52,7 +55,7 @@ impl Store {
                 })?;
                 Ok(Store {
                     backend: Backend::Local(LocalFileSystem::new_with_prefix(data_dir)?),
-                    update_lock: Default::default(),
+                    update_lock: tokio::sync::Mutex::default(),
                 })
             }
             StorageConfig::S3 {
@@ -72,7 +75,7 @@ impl Store {
                 }
                 Ok(Store {
                     backend: Backend::S3(builder.build()?),
-                    update_lock: Default::default(),
+                    update_lock: tokio::sync::Mutex::default(),
                 })
             }
         }
@@ -124,10 +127,10 @@ impl Store {
 
     /// Read an object's bytes.
     pub async fn get(&self, key: &str) -> Result<Bytes, Error> {
-        Ok(self.get_result(&Self::path(key)).await?.bytes().await?)
+        self.get_result(&Self::path(key)).await?.bytes().await
     }
 
-    /// Read bytes plus metadata (incl. the ETag used for compare-and-swap).
+    /// Read bytes plus metadata (incl. the `ETag` used for compare-and-swap).
     pub async fn get_with_meta(&self, key: &str) -> Result<(Bytes, ObjectMeta), Error> {
         let result = self.get_result(&Self::path(key)).await?;
         let meta = result.meta.clone();
@@ -165,8 +168,8 @@ impl Store {
     }
 
     /// Compare-and-swap put: succeeds only if the stored object still matches
-    /// `current`. S3: native If-Match conditional put. Local: lock-guarded
-    /// head-compare-overwrite (LocalFileSystem ships no conditional update).
+    /// `current`. `S3`: native `If-Match` conditional put. Local: lock-guarded
+    /// head-compare-overwrite (`LocalFileSystem` ships no conditional update).
     pub async fn put_update(
         &self,
         key: &str,
@@ -202,7 +205,43 @@ impl Store {
         }
     }
 
-    /// Delete an object; deleting an absent object is fine (idempotent).
+    /// Boot self-test: the registration lock and the setup lock rely on
+    /// `put_create` failing on the second create. Verify the backend
+    /// actually honors conditional creates before serving anything - S3
+    /// implementations that ignore the headers would silently turn the
+    /// create-lock into an overwrite.
+    pub async fn verify_conditional_create(&self) -> Result<(), Error> {
+        const PROBE: &str = ".boot-create-probe";
+
+        match self.put_create(PROBE, b"first".as_slice()).await {
+            Ok(()) | Err(Error::AlreadyExists { .. }) => {}
+            Err(e) => return Err(e),
+        }
+        match self.put_create(PROBE, b"second".as_slice()).await {
+            Err(Error::AlreadyExists { .. }) => {}
+            Ok(()) => {
+                let _ = self.delete(PROBE).await;
+                return Err(Error::Generic {
+                    store: self.label(),
+                    source: "backend accepted a second conditional create; \
+                             PutMode::Create is not honored, so the registration/idempotency locks would not be atomic"
+                        .into(),
+                });
+            }
+            Err(e) => return Err(e),
+        }
+        // Cleanup: the delete is best-effort; a dangling probe object makes
+        // the next boot's first create fail AlreadyExists, which this test
+        // tolerates above.
+        match self.delete(PROBE).await {
+            Ok(()) | Err(Error::NotFound { .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Delete an object. NOTE: storage-level delete is NOT idempotent:
+    /// `LocalFileSystem` reports `NotFound` for a missing object (`S3` does
+    /// not). Route-level idempotency (204 regardless) maps that here.
     pub async fn delete(&self, key: &str) -> Result<(), Error> {
         self.delete_object(&Self::path(key)).await
     }
@@ -247,17 +286,11 @@ mod tests {
 
         store.put(key, b"hello".as_slice()).await.unwrap();
         assert!(store.exists(key).await.unwrap());
-        assert_eq!(
-            store.get(key).await.unwrap(),
-            Bytes::from_static(b"hello")
-        );
+        assert_eq!(store.get(key).await.unwrap(), Bytes::from_static(b"hello"));
 
         store.delete(key).await.unwrap();
         assert!(!store.exists(key).await.unwrap());
-        assert!(matches!(
-            store.get(key).await,
-            Err(Error::NotFound { .. })
-        ));
+        assert!(matches!(store.get(key).await, Err(Error::NotFound { .. })));
     }
 
     #[tokio::test]
@@ -271,9 +304,7 @@ mod tests {
 
         // Second create must lose - the registration race is decided here.
         assert!(matches!(
-            store
-                .put_create(KEY_CREDENTIAL, b"second".as_slice())
-                .await,
+            store.put_create(KEY_CREDENTIAL, b"second".as_slice()).await,
             Err(Error::AlreadyExists { .. })
         ));
         assert_eq!(
