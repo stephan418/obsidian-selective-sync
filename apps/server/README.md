@@ -1,9 +1,12 @@
 # selective-sync-server
 
 Single-user sync server for the Selective Obsidian Sync project. This is the
-M0 skeleton: Rocket is wired up, config comes from the environment, and one
-placeholder route answers at `GET /`. See [`plan.md`](./plan.md) for the full
-design; endpoint implementation follows its milestones (M1+).
+M0 skeleton plus the storage layer: Rocket is wired up, config comes from the
+environment, the `object_store`-backed storage layer (local data dir or any
+S3-compatible endpoint) is initialized at boot, and one placeholder route
+answers at `GET /` (reporting the active storage backend). See
+[`plan.md`](./plan.md) for the full design; endpoint implementation follows
+its milestones (M1+).
 
 ## Development
 
@@ -20,6 +23,13 @@ defaulted; invalid values abort startup):
 |---|---|
 | `HOST` | `0.0.0.0` |
 | `PORT` | `8420` |
+| `STORAGE_BACKEND` | `local` (`local` \| `s3`) |
+| `DATA_DIR` | `./data` (local backend; created at boot) |
+| `S3_ENDPOINT` | — (required when `STORAGE_BACKEND=s3`) |
+| `S3_BUCKET` | — (required when `STORAGE_BACKEND=s3`) |
+| `S3_ACCESS_KEY_ID` | — (required when `STORAGE_BACKEND=s3`) |
+| `S3_SECRET_ACCESS_KEY` | — (required when `STORAGE_BACKEND=s3`) |
+| `S3_REGION` | — (optional; S3 request signing) |
 
 Placeholder route: `GET /` returns `{"service": "selective-sync-server", "version": ...}`.
 It is not part of the API contract and will be folded into the real routes or

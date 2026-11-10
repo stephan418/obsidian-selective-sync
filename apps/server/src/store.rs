@@ -1,0 +1,312 @@
+use bytes::Bytes;
+use object_store::aws::{AmazonS3, AmazonS3Builder};
+use object_store::local::LocalFileSystem;
+use object_store::path::Path;
+use object_store::{
+    Error, GetResult, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload,
+    PutResult, UpdateVersion,
+};
+
+use crate::config::StorageConfig;
+
+/// The only keys this server owns (plan.md §6). Consumed by the contract
+/// routes from M1 onwards.
+#[allow(dead_code)]
+pub const KEY_SERVER_SETUP: &str = "server_setup.bin";
+#[allow(dead_code)]
+pub const KEY_CREDENTIAL: &str = "credential.bin";
+#[allow(dead_code)]
+pub const KEY_SESSIONS: &str = "sessions.json";
+#[allow(dead_code)]
+pub const KEY_MANIFEST: &str = "manifest.json";
+
+/// Blob object key: `blobs/<fileId>`. Consumed by the files routes from M3.
+#[allow(dead_code)]
+pub fn blob_key(id: &str) -> Path {
+    Path::from(format!("blobs/{id}"))
+}
+
+/// Env-selected backend (plan §7). Exactly two, forever.
+enum Backend {
+    Local(LocalFileSystem),
+    S3(AmazonS3),
+}
+
+pub struct Store {
+    backend: Backend,
+    // Serializes the local backend's check-then-write CAS: object_store's
+    // LocalFileSystem does not implement PutMode::Update (NotImplemented as
+    // of 0.14.2), so the local arm of put_update verifies the stored ETag
+    // and overwrites under this lock - correct in this single-process
+    // server (plan §8). The S3 arm uses native If-Match conditionals.
+    update_lock: tokio::sync::Mutex<()>,
+}
+
+impl Store {
+    pub fn init(cfg: &StorageConfig) -> Result<Store, Error> {
+        match cfg {
+            StorageConfig::Local { data_dir } => {
+                std::fs::create_dir_all(data_dir).map_err(|e| Error::Generic {
+                    store: "local",
+                    source: Box::new(e),
+                })?;
+                Ok(Store {
+                    backend: Backend::Local(LocalFileSystem::new_with_prefix(data_dir)?),
+                    update_lock: Default::default(),
+                })
+            }
+            StorageConfig::S3 {
+                endpoint,
+                bucket,
+                access_key_id,
+                secret_access_key,
+                region,
+            } => {
+                let mut builder = AmazonS3Builder::new()
+                    .with_bucket_name(bucket)
+                    .with_endpoint(endpoint)
+                    .with_access_key_id(access_key_id)
+                    .with_secret_access_key(secret_access_key);
+                if let Some(region) = region {
+                    builder = builder.with_region(region);
+                }
+                Ok(Store {
+                    backend: Backend::S3(builder.build()?),
+                    update_lock: Default::default(),
+                })
+            }
+        }
+    }
+
+    fn dispatch_ref(&self) -> &dyn std::fmt::Display {
+        match &self.backend {
+            Backend::Local(s) => s,
+            Backend::S3(s) => s,
+        }
+    }
+
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult, Error> {
+        match &self.backend {
+            Backend::Local(s) => s.put_opts(location, payload, opts).await,
+            Backend::S3(s) => s.put_opts(location, payload, opts).await,
+        }
+    }
+
+    async fn get_result(&self, location: &Path) -> Result<GetResult, Error> {
+        match &self.backend {
+            Backend::Local(s) => s.get(location).await,
+            Backend::S3(s) => s.get(location).await,
+        }
+    }
+
+    async fn head(&self, location: &Path) -> Result<ObjectMeta, Error> {
+        match &self.backend {
+            Backend::Local(s) => s.head(location).await,
+            Backend::S3(s) => s.head(location).await,
+        }
+    }
+
+    async fn delete_object(&self, location: &Path) -> Result<(), Error> {
+        match &self.backend {
+            Backend::Local(s) => s.delete(location).await,
+            Backend::S3(s) => s.delete(location).await,
+        }
+    }
+
+    fn path(key: &str) -> Path {
+        Path::from(key)
+    }
+
+    /// Read an object's bytes.
+    pub async fn get(&self, key: &str) -> Result<Bytes, Error> {
+        Ok(self.get_result(&Self::path(key)).await?.bytes().await?)
+    }
+
+    /// Read bytes plus metadata (incl. the ETag used for compare-and-swap).
+    pub async fn get_with_meta(&self, key: &str) -> Result<(Bytes, ObjectMeta), Error> {
+        let result = self.get_result(&Self::path(key)).await?;
+        let meta = result.meta.clone();
+        let bytes = result.bytes().await?;
+        Ok((bytes, meta))
+    }
+
+    /// Stat an object.
+    pub async fn meta(&self, key: &str) -> Result<ObjectMeta, Error> {
+        self.head(&Self::path(key)).await
+    }
+
+    /// True iff the object currently exists.
+    pub async fn exists(&self, key: &str) -> Result<bool, Error> {
+        match self.head(&Self::path(key)).await {
+            Ok(_) => Ok(true),
+            Err(Error::NotFound { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Overwrite (idempotent) put.
+    pub async fn put(&self, key: &str, payload: impl Into<PutPayload>) -> Result<(), Error> {
+        self.put_opts(&Self::path(key), payload.into(), PutOptions::default())
+            .await
+            .map(|_| ())
+    }
+
+    /// Create-only put: fails if the object exists (If-None-Match: * on S3).
+    pub async fn put_create(&self, key: &str, payload: impl Into<PutPayload>) -> Result<(), Error> {
+        let opts = PutOptions::from(PutMode::Create);
+        self.put_opts(&Self::path(key), payload.into(), opts)
+            .await
+            .map(|_| ())
+    }
+
+    /// Compare-and-swap put: succeeds only if the stored object still matches
+    /// `current`. S3: native If-Match conditional put. Local: lock-guarded
+    /// head-compare-overwrite (LocalFileSystem ships no conditional update).
+    pub async fn put_update(
+        &self,
+        key: &str,
+        current: &ObjectMeta,
+        payload: impl Into<PutPayload>,
+    ) -> Result<(), Error> {
+        let location = Self::path(key);
+        match &self.backend {
+            Backend::S3(s) => {
+                let mode = PutMode::Update(UpdateVersion {
+                    e_tag: current.e_tag.clone(),
+                    version: current.version.clone(),
+                });
+                s.put_opts(&location, payload.into(), PutOptions::from(mode))
+                    .await
+                    .map(|_| ())
+            }
+            Backend::Local(_) => {
+                let _guard = self.update_lock.lock().await;
+                let now = self.head(&location).await?;
+                if now.e_tag != current.e_tag || now.version != current.version {
+                    return Err(Error::Precondition {
+                        path: key.to_string(),
+                        source: format!(
+                            "object changed since read (have etag {:?}, expected {:?})",
+                            now.e_tag, current.e_tag
+                        )
+                        .into(),
+                    });
+                }
+                self.put(key, payload).await
+            }
+        }
+    }
+
+    /// Delete an object; deleting an absent object is fine (idempotent).
+    pub async fn delete(&self, key: &str) -> Result<(), Error> {
+        self.delete_object(&Self::path(key)).await
+    }
+
+    /// Human label of the active backend, e.g. for boot logs.
+    pub fn label(&self) -> &'static str {
+        match &self.backend {
+            Backend::Local(_) => "local",
+            Backend::S3(_) => "s3",
+        }
+    }
+}
+
+impl std::fmt::Display for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.dispatch_ref().fmt(f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_store(label: &str) -> Store {
+        let dir = std::env::temp_dir().join(format!(
+            "selective-sync-store-{}-{}",
+            std::process::id(),
+            label
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = StorageConfig::Local { data_dir: dir };
+        Store::init(&cfg).expect("store init")
+    }
+
+    #[tokio::test]
+    async fn put_get_delete_roundtrip() {
+        let store = test_store("roundtrip");
+        let key = blob_key(&"a".repeat(64));
+        let key = key.as_ref();
+
+        assert!(!store.exists(key).await.unwrap());
+
+        store.put(key, b"hello".as_slice()).await.unwrap();
+        assert!(store.exists(key).await.unwrap());
+        assert_eq!(
+            store.get(key).await.unwrap(),
+            Bytes::from_static(b"hello")
+        );
+
+        store.delete(key).await.unwrap();
+        assert!(!store.exists(key).await.unwrap());
+        assert!(matches!(
+            store.get(key).await,
+            Err(Error::NotFound { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn create_mode_is_a_one_shot_lock() {
+        let store = test_store("create-lock");
+
+        store
+            .put_create(KEY_CREDENTIAL, b"envelope".as_slice())
+            .await
+            .unwrap();
+
+        // Second create must lose - the registration race is decided here.
+        assert!(matches!(
+            store
+                .put_create(KEY_CREDENTIAL, b"second".as_slice())
+                .await,
+            Err(Error::AlreadyExists { .. })
+        ));
+        assert_eq!(
+            store.get(KEY_CREDENTIAL).await.unwrap(),
+            Bytes::from_static(b"envelope")
+        );
+    }
+
+    #[tokio::test]
+    async fn update_mode_rejects_stale_etag() {
+        let store = test_store("cas");
+
+        store.put(KEY_MANIFEST, b"v1".as_slice()).await.unwrap();
+        let (_, meta_v1) = store.get_with_meta(KEY_MANIFEST).await.unwrap();
+
+        // Fresh meta commits.
+        store
+            .put_update(KEY_MANIFEST, &meta_v1, b"v2 payload".as_slice())
+            .await
+            .unwrap();
+        let (_, meta_v2) = store.get_with_meta(KEY_MANIFEST).await.unwrap();
+        assert_ne!(meta_v1.e_tag, meta_v2.e_tag);
+
+        // Racing on the stale meta must fail - this becomes the 409.
+        assert!(matches!(
+            store
+                .put_update(KEY_MANIFEST, &meta_v1, b"v3 payload".as_slice())
+                .await,
+            Err(Error::Precondition { .. })
+        ));
+        assert_eq!(
+            store.get(KEY_MANIFEST).await.unwrap(),
+            Bytes::from_static(b"v2 payload")
+        );
+    }
+}

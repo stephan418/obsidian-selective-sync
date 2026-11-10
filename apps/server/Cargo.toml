@@ -5,7 +5,13 @@ edition = "2024"
 description = "Selective Obsidian Sync server (see plan.md)"
 
 [dependencies]
+bytes = "1"
+object_store = { version = "0.14.2", features = ["aws"] }
 rocket = { version = "0.5.2", features = ["json"] }
+tokio = { version = "1.54.1", features = ["sync"] }
 
 [profile.release]
 strip = "symbols"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", default-features = false, features = ["macros", "rt"] }
