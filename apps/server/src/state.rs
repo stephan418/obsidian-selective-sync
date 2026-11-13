@@ -35,6 +35,10 @@ pub struct AppState {
     pub handle_ttl: Duration,
     /// Bootstrap secret for the registration routes (constant-time checked).
     pub registration_token: String,
+    /// Raw-body cap on the authenticated PUT routes (plan §3/§7).
+    pub max_file_bytes: usize,
+    /// Fleet quota: total of `blobs/` + manifest bytes (plan §6).
+    pub quota_bytes: usize,
 }
 
 impl AppState {
@@ -71,6 +75,8 @@ impl AppState {
             limiter: LoginLimiter::new(),
             handle_ttl: cfg.handle_ttl,
             registration_token: cfg.registration_token.clone(),
+            max_file_bytes: cfg.max_file_bytes,
+            quota_bytes: cfg.quota_bytes,
         })
     }
 }

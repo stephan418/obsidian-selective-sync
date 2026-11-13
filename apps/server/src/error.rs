@@ -53,6 +53,29 @@ impl ApiError {
         ApiError::simple(Status::NotFound, "not-found")
     }
 
+    /// 400 for a `files/:id` path parameter that is not exactly 64
+    /// lowercase hex chars (§3).
+    pub fn bad_id() -> ApiError {
+        ApiError::simple(Status::BadRequest, "bad-id")
+    }
+
+    /// 413 on the files routes: raw body over `MAX_FILE_BYTES`, or cut
+    /// short by the Rocket limit above it.
+    pub fn file_too_large() -> ApiError {
+        ApiError::simple(Status::PayloadTooLarge, "file-too-large")
+    }
+
+    /// 413 on the files (and manifest) routes: the write would push the
+    /// fleet over `QUOTA_BYTES` (§6).
+    pub fn quota_exceeded() -> ApiError {
+        ApiError::simple(Status::PayloadTooLarge, "quota-exceeded")
+    }
+
+    /// 413 on `register/finish` (its §3 code for the uniform raw-body cap).
+    pub fn too_large() -> ApiError {
+        ApiError::simple(Status::PayloadTooLarge, "too-large")
+    }
+
     pub fn bad_registration_token() -> ApiError {
         ApiError::simple(Status::Forbidden, "bad-registration-token")
     }
@@ -95,3 +118,23 @@ impl<'r> Responder<'r, 'static> for ApiError {
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
+
+// --- catchers -----------------------------------------------------------------------
+
+/// `401` catcher: the machine-readable answer when the `Authenticated`
+/// guard rejects a request at routing time. Handler-side 401s are direct
+/// `ApiError` responders and never pass through catchers, so this fires
+/// only for guard rejections - which happen before a route's data guard
+/// reads the body, so an unauthenticated request buffers nothing.
+#[rocket::catch(401)]
+pub fn unauthorized_catcher() -> ApiError {
+    ApiError::unauthorized()
+}
+
+/// `403` catcher: the same role for the `RegistrationToken` guard on the
+/// registration routes. Handler-side 403s are direct responders, so the
+/// bootstrapping-secret rejection is the only routing-time 403 there is.
+#[rocket::catch(403)]
+pub fn forbidden_catcher() -> ApiError {
+    ApiError::bad_registration_token()
+}

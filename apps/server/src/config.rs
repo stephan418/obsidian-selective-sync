@@ -7,6 +7,20 @@ const DEFAULT_HOST: IpAddr = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
 const DEFAULT_PORT: u16 = 8420;
 const DEFAULT_SESSION_TTL_DAYS: u64 = 30;
 
+/// Raw-body cap on every authenticated-body PUT (the uniform rule of
+/// plan §3: register/finish, manifest, files). One env var for all of
+/// them; the per-file cap from root §10/§12.
+pub const DEFAULT_MAX_FILE_BYTES: usize = 25 * 1024 * 1024;
+
+/// Fleet quota: total of `blobs/` + manifest bytes an accepted write
+/// must not push over (plan §6).
+pub const DEFAULT_QUOTA_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Slack above `MAX_FILE_BYTES` handed to Rocket's data limits: in-cap
+/// bodies are never truncated by the guard, and the route owns the
+/// precise check with its machine-readable error code (plan §7).
+pub const BODY_LIMIT_SLACK: usize = 8 * 1024;
+
 /// Storage backend selection: `local` data dir or any
 /// S3-compatible endpoint, behind the same object keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +71,12 @@ pub struct Config {
     /// Login handshake (KE2 issued, KE3 pending) lifetime: 60 seconds by
     /// default; a Config field so tests can shrink it.
     pub handle_ttl: std::time::Duration,
+    /// Raw request-body cap on the authenticated body-PUT routes
+    /// (register/finish, manifest, files), plus the Rocket data limit
+    /// derived from it.
+    pub max_file_bytes: usize,
+    /// Fleet quota: total of `blobs/` + manifest bytes (plan §6).
+    pub quota_bytes: usize,
 }
 
 impl Config {
@@ -92,6 +112,11 @@ impl Config {
             "SESSION_TTL_DAYS",
         );
 
+        let max_file_bytes =
+            env_parse_or("MAX_FILE_BYTES", DEFAULT_MAX_FILE_BYTES, "MAX_FILE_BYTES");
+
+        let quota_bytes = env_parse_or("QUOTA_BYTES", DEFAULT_QUOTA_BYTES, "QUOTA_BYTES");
+
         Config {
             host,
             port,
@@ -104,15 +129,24 @@ impl Config {
             session_ttl_days,
             registration_token,
             handle_ttl: std::time::Duration::from_secs(60),
+            max_file_bytes,
+            quota_bytes,
         }
     }
 }
 
-/// Build the launch figment for Rocket (host/port from `Config`).
+/// Build the launch figment for Rocket (host/port from `Config`; the
+/// data limit for the capped body guards from `MAX_FILE_BYTES`).
 pub fn launch_figment(cfg: &Config) -> Figment {
+    let limit = cfg.max_file_bytes.saturating_add(BODY_LIMIT_SLACK) as u64;
+
     rocket::Config::figment()
         .merge(("address", cfg.host))
         .merge(("port", cfg.port))
+        .merge((
+            rocket::Config::LIMITS,
+            rocket::data::Limits::new().limit("string", rocket::data::ByteUnit::Byte(limit)),
+        ))
 }
 
 fn storage_from_env() -> StorageConfig {

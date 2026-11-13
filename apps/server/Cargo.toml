@@ -7,6 +7,7 @@ description = "Selective Obsidian Sync server (see plan.md)"
 [dependencies]
 base64 = "0.23.1"
 bytes = "1"
+futures = { version = "0.3", default-features = false, features = ["std"] }
 governor = "0.10.4"
 object_store = { version = "0.14.2", features = ["aws"] }
 opaque-ke = { version = "4.0.1", features = ["argon2"] }

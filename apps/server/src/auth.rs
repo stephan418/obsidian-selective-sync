@@ -115,21 +115,41 @@ pub struct LoginFinishResponseBody {
 
 // --- handlers ---------------------------------------------------------------------
 
-/// Request guard: the raw `X-Registration-Token` header, if presented.
-pub struct PresentedRegistrationToken(pub Option<String>);
+/// Request guard: the bootstrap secret (X-Registration-Token) presented
+/// matches the configured one (constant-time). A rejecting guard: on
+/// failure routing aborts and the 403 catcher answers, before the
+/// route's data guard reads the request body - so a foreign
+/// registration attempt buffers nothing.
+pub struct RegistrationToken;
 
 #[rocket::async_trait]
-impl<'r> rocket::request::FromRequest<'r> for PresentedRegistrationToken {
-    type Error = std::convert::Infallible;
+impl<'r> rocket::request::FromRequest<'r> for RegistrationToken {
+    type Error = ApiError;
 
     async fn from_request(
         req: &'r rocket::Request<'_>,
     ) -> rocket::request::Outcome<Self, Self::Error> {
-        rocket::request::Outcome::Success(PresentedRegistrationToken(
-            req.headers()
-                .get_one("X-Registration-Token")
-                .map(str::to_string),
-        ))
+        let forbidden = || {
+            rocket::request::Outcome::Error((
+                rocket::http::Status::Forbidden,
+                ApiError::bad_registration_token(),
+            ))
+        };
+
+        let Some(app) = req.rocket().state::<AppState>() else {
+            return rocket::request::Outcome::Error((
+                rocket::http::Status::InternalServerError,
+                ApiError::internal("no managed AppState"),
+            ));
+        };
+
+        let presented = req.headers().get_one("X-Registration-Token");
+
+        if registration_token_ok(presented, &app.registration_token) {
+            rocket::request::Outcome::Success(RegistrationToken)
+        } else {
+            forbidden()
+        }
     }
 }
 
@@ -153,20 +173,17 @@ fn registration_token_ok(presented: Option<&str>, expected: &str) -> bool {
 
 /// Registration message 1: blinded request -> registration response.
 /// Served only while no credential record exists, and only with the
-/// bootstrap secret (X-Registration-Token): without it, registration would
-/// be first-come-first-served on a fresh deployment. The OPRF key material
-/// derives under the single allowed username (`SYNC_USERNAME`), so the
-/// enrollment is bound to that name.
+/// bootstrap secret (X-Registration-Token): without it, registration
+/// would be first-come-first-served on a fresh deployment. The `RegistrationToken`
+/// guard gates at routing time, before the body is read. The OPRF key
+/// material derives under the single allowed username (`SYNC_USERNAME`),
+/// so the enrollment is bound to that name.
 #[rocket::post("/register", data = "<body>")]
 pub async fn register(
     state: &State<AppState>,
-    token: PresentedRegistrationToken,
+    _token: RegistrationToken,
     body: rocket::serde::json::Json<RegisterBody>,
 ) -> ApiResult<rocket::serde::json::Json<RegisterResponseBody>> {
-    if !registration_token_ok(token.0.as_deref(), &state.registration_token) {
-        return Err(ApiError::bad_registration_token());
-    }
-
     if state.store.exists(store::KEY_CREDENTIAL).await? {
         return Err(ApiError::registered());
     }
@@ -185,22 +202,28 @@ pub async fn register(
     }))
 }
 
-/// Registration message 3: upload the envelope record. The create-only
-/// store write decides any registration race; the loser gets 403.
+/// Registration message 3: upload the envelope record. The
+/// `RegistrationToken` guard gates at routing time, so the body below
+/// is only ever buffered for a correctly credentialed request; the
+/// uniform raw body rule of §3 applies here first (`MAX_FILE_BYTES`,
+/// this route's code `too-large`); the create-only store write decides
+/// any registration race; the loser gets 403.
 #[rocket::post("/register/finish", data = "<body>")]
 pub async fn register_finish(
     state: &State<AppState>,
-    token: PresentedRegistrationToken,
-    body: rocket::serde::json::Json<RegisterFinishBody>,
+    _token: RegistrationToken,
+    body: rocket::data::Capped<String>,
 ) -> ApiResult<rocket::response::status::NoContent> {
-    if !registration_token_ok(token.0.as_deref(), &state.registration_token) {
-        return Err(ApiError::bad_registration_token());
-    }
-
     if state.store.exists(store::KEY_CREDENTIAL).await? {
         return Err(ApiError::registered());
     }
 
+    if !body.is_complete() || body.len() > state.max_file_bytes {
+        return Err(ApiError::too_large());
+    }
+
+    let body: RegisterFinishBody = serde_json::from_str(&body.into_inner())
+        .map_err(|e| ApiError::bad_request_with(&format!("invalid body: {e}")))?;
     let upload = RegistrationUpload::<Suite>::deserialize(&b64_decode(&body.upload)?)
         .map_err(|e| ApiError::bad_request_with(&format!("invalid registration upload: {e}")))?;
 
@@ -353,7 +376,7 @@ pub async fn login_finish(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, StorageConfig};
+    use crate::config::{Config, DEFAULT_MAX_FILE_BYTES, DEFAULT_QUOTA_BYTES, StorageConfig};
 
     use opaque_ke::{
         ClientLogin, ClientLoginFinishParameters, ClientRegistration,
@@ -385,6 +408,8 @@ mod tests {
             session_ttl_days: 30,
             registration_token: REG_TOKEN.to_string(),
             handle_ttl: std::time::Duration::from_secs(60),
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            quota_bytes: DEFAULT_QUOTA_BYTES,
         }
     }
 
@@ -602,6 +627,27 @@ mod tests {
         .expect("utf8");
         assert!(!on_disk.contains(token), "token never at rest");
         assert!(on_disk.contains(&hex_encode(&Sha256::digest(&raw))));
+
+        // The §9.2 lifecycle leg: a login-minted token drives the file
+        // surface end to end.
+        let file_uri = format!("/api/files/{}", "a".repeat(64));
+        let envelope = format!(r#"{{"iv":"{}","ct":"QQ=="}}"#, b64_encode(&[1u8; 12]));
+
+        let status = authorized_put_raw(&client, &file_uri, Some(token), &envelope).await;
+        assert_eq!(status, 204, "upload with a login-minted token");
+
+        let (status, body) = authorized_get(&client, &file_uri, Some(token)).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["iv"], b64_encode(&[1u8; 12]));
+
+        assert_eq!(
+            authorized_delete(&client, &file_uri, Some(token)).await,
+            204
+        );
+
+        let (status, body) = authorized_get(&client, &file_uri, Some(token)).await;
+        assert_eq!(status, 404);
+        assert_eq!(body["error"], "not-found");
     }
 
     #[tokio::test]
@@ -763,6 +809,108 @@ mod tests {
         assert_eq!(status, 200);
     }
 
+    /// POST raw bytes that need not be valid UTF-8, with an optional
+    /// X-Registration-Token header.
+    async fn post_body_bytes(
+        client: &Client,
+        uri: &str,
+        token: Option<&str>,
+        body: Vec<u8>,
+    ) -> (u16, rocket::serde::json::Value) {
+        let mut request = client.post(uri).body(body);
+
+        if let Some(token) = token {
+            request = request.header(rocket::http::Header::new(
+                "X-Registration-Token",
+                token.to_string(),
+            ));
+        }
+
+        let response = request.dispatch().await;
+        let status = response.status().code;
+
+        let json = response
+            .into_json()
+            .await
+            .unwrap_or(rocket::serde::json::Value::Null);
+
+        (status, json)
+    }
+
+    /// P1 regression, register/finish leg: the bootstrapping-secret check
+    /// used to run inside the handler, under the Capped<String> data
+    /// guard, so a request with a bad or missing token still had its body
+    /// fully buffered before the 403. The rejecting `RegistrationToken`
+    /// guard must refuse at routing time, with nothing read. The probe is
+    /// the same invalid-UTF-8 body as in the files tests: it can only ever
+    /// fail the data guard, so a 400 would prove the bytes were buffered.
+    #[tokio::test]
+    async fn an_unauthorized_registration_upload_is_never_buffered() {
+        let client = test_client("reg-pre-buffer").await;
+
+        let mut poisoned = br#"{"upload":"#.to_vec();
+        poisoned.push(0xff);
+        poisoned.extend_from_slice(br#""}"#);
+
+        let (status, json) =
+            post_body_bytes(&client, "/api/auth/register/finish", None, poisoned.clone()).await;
+
+        assert_eq!(status, 403, "no token: refused before the body is read");
+        assert_eq!(json["error"], "bad-registration-token");
+
+        let (status, json) = post_body_bytes(
+            &client,
+            "/api/auth/register/finish",
+            Some("wrong-token"),
+            poisoned,
+        )
+        .await;
+
+        assert_eq!(status, 403, "wrong token: the same refusal");
+        assert_eq!(json["error"], "bad-registration-token");
+
+        // Positive control: with the right secret the same bytes reach the
+        // data guard and fail exactly there - proving the order.
+        let mut poisoned = br#"{"upload":"#.to_vec();
+        poisoned.push(0xff);
+        poisoned.extend_from_slice(br#""}"#);
+
+        let (status, _) = post_body_bytes(
+            &client,
+            "/api/auth/register/finish",
+            Some(REG_TOKEN),
+            poisoned,
+        )
+        .await;
+
+        assert_eq!(
+            status, 400,
+            "authenticated: the data guard runs and decodes"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_registration_upload_is_refused() {
+        let mut cfg = test_config("oversized-upload");
+        cfg.max_file_bytes = 64;
+        let client = Client::tracked(crate::build_rocket(cfg).await)
+            .await
+            .expect("rocket");
+
+        // A right-token upload whose raw body dwarfs the cap: this
+        // route's coded 413, per the uniform body rule (§3).
+        let (status, json, _) = post_register_raw(
+            &client,
+            "/api/auth/register/finish",
+            &serde_json::json!({ "upload": b64_encode(&[9u8; 128]) }),
+            Some(REG_TOKEN.to_string()),
+        )
+        .await;
+
+        assert_eq!(status, 413);
+        assert_eq!(json["error"], "too-large");
+    }
+
     #[tokio::test]
     async fn every_login_charges_the_global_bucket() {
         let client = test_client("reserve-model").await;
@@ -829,6 +977,41 @@ mod tests {
     /// POST a bearer-protected route with a given Authorization header.
     async fn authorized_post(client: &Client, uri: &str, bearer: Option<&str>) -> u16 {
         let mut request = client.post(uri);
+
+        if let Some(token) = bearer {
+            request = request.header(rocket::http::Header::new(
+                "Authorization",
+                format!("Bearer {token}"),
+            ));
+        }
+
+        let response = request.dispatch().await;
+        response.status().code
+    }
+
+    /// PUT a bearer-protected route with a raw body.
+    async fn authorized_put_raw(
+        client: &Client,
+        uri: &str,
+        bearer: Option<&str>,
+        body: &str,
+    ) -> u16 {
+        let mut request = client.put(uri).body(body);
+
+        if let Some(token) = bearer {
+            request = request.header(rocket::http::Header::new(
+                "Authorization",
+                format!("Bearer {token}"),
+            ));
+        }
+
+        let response = request.dispatch().await;
+        response.status().code
+    }
+
+    /// DELETE a bearer-protected route.
+    async fn authorized_delete(client: &Client, uri: &str, bearer: Option<&str>) -> u16 {
+        let mut request = client.delete(uri);
 
         if let Some(token) = bearer {
             request = request.header(rocket::http::Header::new(

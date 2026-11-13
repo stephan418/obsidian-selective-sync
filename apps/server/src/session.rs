@@ -211,6 +211,9 @@ fn jsonify(
 
 /// Request guard: the `Authorization: Bearer <token>` presented is valid
 /// (verified against the session cache, with sliding renewal applied).
+/// A rejecting guard: on failure, routing aborts and the 401 catcher
+/// answers - before any route's data guard reads the request body, so
+/// an unauthenticated call buffers nothing.
 pub struct Authenticated(pub String);
 
 #[rocket::async_trait]
@@ -251,16 +254,12 @@ pub struct WhoamiBody {
 }
 
 /// Cheap session check: `200 {"username"}` when the bearer token is valid.
+/// The guard is the only failure path, so the handler itself is infallible.
 #[rocket::get("/whoami")]
-pub fn whoami(
-    state: &State<AppState>,
-    auth: Result<Authenticated, ApiError>,
-) -> ApiResult<Json<WhoamiBody>> {
-    auth?;
-
-    Ok(Json(WhoamiBody {
+pub fn whoami(state: &State<AppState>, _auth: Authenticated) -> Json<WhoamiBody> {
+    Json(WhoamiBody {
         username: state.username.clone(),
-    }))
+    })
 }
 
 /// Revoke the presented token; `204`. Only a valid token reaches this
@@ -269,9 +268,8 @@ pub fn whoami(
 #[rocket::post("/logout")]
 pub async fn logout(
     state: &State<AppState>,
-    auth: Result<Authenticated, ApiError>,
+    auth: Authenticated,
 ) -> ApiResult<rocket::response::status::NoContent> {
-    let auth = auth?;
     state.sessions.revoke(&auth.0).await?;
 
     Ok(rocket::response::status::NoContent)
