@@ -17,13 +17,13 @@ pub const KEY_SERVER_SETUP: &str = "server_setup.bin";
 pub const KEY_CREDENTIAL: &str = "credential.bin";
 #[allow(dead_code)]
 pub const KEY_SESSIONS: &str = "sessions.json";
-#[allow(dead_code)]
 pub const KEY_MANIFEST: &str = "manifest.json";
 
-/// Blob object key: `blobs/<fileId>`. Consumed by the files routes.
-#[allow(dead_code)]
-pub fn blob_key(id: &str) -> Path {
-    Path::from(format!("blobs/{id}"))
+/// Blob object key: `blobs/<fileId>`. The upstream lexical id validation
+/// makes this the only place object keys are built — and therefore the
+/// path-traversal defense.
+pub fn blob_key(id: &str) -> String {
+    format!("blobs/{id}")
 }
 
 /// Env-selected backend. Exactly two, forever.
@@ -111,6 +111,18 @@ impl Store {
         match &self.backend {
             Backend::Local(s) => s.head(location).await,
             Backend::S3(s) => s.head(location).await,
+        }
+    }
+
+    /// List every object under a prefix, transparently across backend
+    /// pagination (the stream continues pulling pages), with sizes for
+    /// the quota sum.
+    async fn list_metas(&self, prefix: Option<&Path>) -> Result<Vec<ObjectMeta>, Error> {
+        use futures::TryStreamExt;
+
+        match &self.backend {
+            Backend::Local(s) => s.list(prefix).try_collect().await,
+            Backend::S3(s) => s.list(prefix).try_collect().await,
         }
     }
 
@@ -253,6 +265,26 @@ impl Store {
             Backend::S3(_) => "s3",
         }
     }
+
+    /// Quota footprint (plan §6): the summed size of every object under
+    /// `blobs/` plus the manifest object. O(listing) per accepted write —
+    /// the accepted personal-scale trade-off of plan §11.5.
+    pub async fn fleet_bytes(&self) -> Result<u64, Error> {
+        let prefix = Path::from("blobs");
+        let mut total = 0u64;
+
+        for meta in self.list_metas(Some(&prefix)).await? {
+            total += meta.size;
+        }
+
+        match self.head(&Self::path(KEY_MANIFEST)).await {
+            Ok(meta) => total += meta.size,
+            Err(Error::NotFound { .. }) => {}
+            Err(e) => return Err(e),
+        }
+
+        Ok(total)
+    }
 }
 
 impl std::fmt::Display for Store {
@@ -280,17 +312,42 @@ mod tests {
     async fn put_get_delete_roundtrip() {
         let store = test_store("roundtrip");
         let key = blob_key(&"a".repeat(64));
-        let key = key.as_ref();
 
-        assert!(!store.exists(key).await.unwrap());
+        assert!(!store.exists(&key).await.unwrap());
 
-        store.put(key, b"hello".as_slice()).await.unwrap();
-        assert!(store.exists(key).await.unwrap());
-        assert_eq!(store.get(key).await.unwrap(), Bytes::from_static(b"hello"));
+        store.put(&key, b"hello".as_slice()).await.unwrap();
+        assert!(store.exists(&key).await.unwrap());
+        assert_eq!(store.get(&key).await.unwrap(), Bytes::from_static(b"hello"));
 
-        store.delete(key).await.unwrap();
-        assert!(!store.exists(key).await.unwrap());
-        assert!(matches!(store.get(key).await, Err(Error::NotFound { .. })));
+        store.delete(&key).await.unwrap();
+        assert!(!store.exists(&key).await.unwrap());
+        assert!(matches!(store.get(&key).await, Err(Error::NotFound { .. })));
+    }
+
+    #[tokio::test]
+    async fn fleet_bytes_sums_blobs_and_the_manifest() {
+        let store = test_store("fleet");
+        assert_eq!(store.fleet_bytes().await.unwrap(), 0, "empty server");
+
+        store
+            .put(&blob_key(&"a".repeat(64)), b"12345".as_slice())
+            .await
+            .unwrap();
+        store
+            .put(&blob_key(&"b".repeat(64)), b"1234567890".as_slice())
+            .await
+            .unwrap();
+        assert_eq!(store.fleet_bytes().await.unwrap(), 15, "blobs only");
+
+        store
+            .put(KEY_MANIFEST, b"1234567890123456789".as_slice())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.fleet_bytes().await.unwrap(),
+            34,
+            "the manifest object counts toward the quota"
+        );
     }
 
     #[tokio::test]

@@ -1,13 +1,14 @@
 mod auth;
 mod config;
 mod error;
+mod files;
 mod session;
 mod state;
 mod store;
 mod throttle;
 
 use rocket::serde::json::{Json, Value, json};
-use rocket::{State, routes};
+use rocket::{State, catchers, routes};
 
 use crate::state::AppState;
 
@@ -32,7 +33,15 @@ async fn build_rocket(cfg: config::Config) -> rocket::Rocket<rocket::Build> {
     rocket::custom(config::launch_figment(&cfg))
         .manage(app)
         .mount("/", routes![index])
-        .mount("/api", routes![session::whoami])
+        .mount(
+            "/api",
+            routes![
+                session::whoami,
+                files::get_file,
+                files::put_file,
+                files::delete_file
+            ],
+        )
         .mount(
             "/api/auth",
             routes![
@@ -42,6 +51,10 @@ async fn build_rocket(cfg: config::Config) -> rocket::Rocket<rocket::Build> {
                 auth::login_finish,
                 session::logout,
             ],
+        )
+        .register(
+            "/",
+            catchers![error::unauthorized_catcher, error::forbidden_catcher],
         )
 }
 
