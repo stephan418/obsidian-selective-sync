@@ -2,6 +2,7 @@ mod auth;
 mod config;
 mod error;
 mod files;
+mod manifest;
 mod session;
 mod state;
 mod store;
@@ -37,9 +38,13 @@ async fn build_rocket(cfg: config::Config) -> rocket::Rocket<rocket::Build> {
             "/api",
             routes![
                 session::whoami,
+                files::list_files,
                 files::get_file,
                 files::put_file,
-                files::delete_file
+                files::delete_file,
+                files::delete_revision,
+                manifest::get_manifest,
+                manifest::put_manifest
             ],
         )
         .mount(

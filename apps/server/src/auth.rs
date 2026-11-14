@@ -629,9 +629,10 @@ mod tests {
         assert!(on_disk.contains(&hex_encode(&Sha256::digest(&raw))));
 
         // The §9.2 lifecycle leg: a login-minted token drives the file
-        // surface end to end.
-        let file_uri = format!("/api/files/{}", "a".repeat(64));
+        // surface end to end, revision-addressed.
         let envelope = format!(r#"{{"iv":"{}","ct":"QQ=="}}"#, b64_encode(&[1u8; 12]));
+        let rev = hex_encode(&Sha256::digest(envelope.as_bytes()));
+        let file_uri = format!("/api/files/{}/{}", "a".repeat(64), rev);
 
         let status = authorized_put_raw(&client, &file_uri, Some(token), &envelope).await;
         assert_eq!(status, 204, "upload with a login-minted token");
@@ -648,6 +649,26 @@ mod tests {
         let (status, body) = authorized_get(&client, &file_uri, Some(token)).await;
         assert_eq!(status, 404);
         assert_eq!(body["error"], "not-found");
+
+        // The manifest leg of the lifecycle: the login-minted token
+        // bootstraps the manifest object at base 0, and a same-base
+        // re-commit is a lost race by definition.
+        let manifest_body = format!(
+            r#"{{"base_version":0,"envelope":{{"iv":"{}","ct":"QQ=="}}}}"#,
+            b64_encode(&[1u8; 12]),
+        );
+
+        let status =
+            authorized_put_raw(&client, "/api/manifest", Some(token), &manifest_body).await;
+        assert_eq!(status, 200, "manifest bootstrap commits at base 0");
+
+        let (status, body) = authorized_get(&client, "/api/manifest", Some(token)).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["version"], 1);
+
+        let status =
+            authorized_put_raw(&client, "/api/manifest", Some(token), &manifest_body).await;
+        assert_eq!(status, 409, "a second commit on the same base is stale");
     }
 
     #[tokio::test]
