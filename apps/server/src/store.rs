@@ -19,10 +19,16 @@ pub const KEY_CREDENTIAL: &str = "credential.bin";
 pub const KEY_SESSIONS: &str = "sessions.json";
 pub const KEY_MANIFEST: &str = "manifest.json";
 
-/// Blob object key: `blobs/<fileId>`. The upstream lexical id validation
-/// makes this the only place object keys are built — and therefore the
-/// path-traversal defense.
-pub fn blob_key(id: &str) -> String {
+/// Object key of one immutable blob revision: `blobs/<fileId>/<rev>`.
+/// The upstream lexical id/rev validation makes this the only place
+/// object keys are built — and therefore the path-traversal defense.
+pub fn revision_key(id: &str, rev: &str) -> String {
+    format!("blobs/{id}/{rev}")
+}
+
+/// Prefix of every stored revision of one file id — the object set the
+/// administrative wildcard delete removes.
+pub fn id_prefix(id: &str) -> String {
     format!("blobs/{id}")
 }
 
@@ -40,6 +46,16 @@ pub struct Store {
     // If-Match conditionals). Consumed by the manifest commit route.
     #[allow(dead_code)]
     update_lock: tokio::sync::Mutex<()>,
+    // One epoch per fleet mutation (`blobs/*` put/delete, manifest
+    // create/update): the routes acquire it across their whole
+    // size-read -> quota-check -> write sequence, so concurrent accepted
+    // writes - blob against blob, blob against manifest - each see the
+    // previous ones' bytes and the `QUOTA_BYTES` budget cannot be
+    // overdrawn by a check-then-act race. Per-process: this server is a
+    // single-writer process by design (like sessions.json); a second
+    // server instance on the same backend would race every mutation, not
+    // just the quota.
+    fleet_lock: tokio::sync::Mutex<()>,
 }
 
 // Most helpers are consumed by the files and manifest routes;
@@ -56,6 +72,7 @@ impl Store {
                 Ok(Store {
                     backend: Backend::Local(LocalFileSystem::new_with_prefix(data_dir)?),
                     update_lock: tokio::sync::Mutex::default(),
+                    fleet_lock: tokio::sync::Mutex::default(),
                 })
             }
             StorageConfig::S3 {
@@ -76,6 +93,7 @@ impl Store {
                 Ok(Store {
                     backend: Backend::S3(builder.build()?),
                     update_lock: tokio::sync::Mutex::default(),
+                    fleet_lock: tokio::sync::Mutex::default(),
                 })
             }
         }
@@ -137,6 +155,16 @@ impl Store {
         Path::from(key)
     }
 
+    /// The fleet mutation epoch: hold across the complete
+    /// size-read -> quota-validation -> write (or delete) sequence of any
+    /// change to quota-accounted objects (`blobs/*`, `manifest.json`).
+    /// Every such route holds it, so accepted mutations are totally
+    /// ordered and each checks the quota against the fleet as left by its
+    /// predecessors.
+    pub async fn fleet_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.fleet_lock.lock().await
+    }
+
     /// Read an object's bytes.
     pub async fn get(&self, key: &str) -> Result<Bytes, Error> {
         self.get_result(&Self::path(key)).await?.bytes().await
@@ -153,6 +181,13 @@ impl Store {
     /// Stat an object.
     pub async fn meta(&self, key: &str) -> Result<ObjectMeta, Error> {
         self.head(&Self::path(key)).await
+    }
+
+    /// List every object under a prefix (recursive string-prefix
+    /// matching, transparent over backend pagination), with sizes and
+    /// modification times — quota sums and reconciliation bookkeeping.
+    pub async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>, Error> {
+        self.list_metas(Some(&Self::path(prefix))).await
     }
 
     /// True iff the object currently exists.
@@ -311,7 +346,7 @@ mod tests {
     #[tokio::test]
     async fn put_get_delete_roundtrip() {
         let store = test_store("roundtrip");
-        let key = blob_key(&"a".repeat(64));
+        let key = revision_key(&"a".repeat(64), &"c".repeat(64));
 
         assert!(!store.exists(&key).await.unwrap());
 
@@ -330,11 +365,17 @@ mod tests {
         assert_eq!(store.fleet_bytes().await.unwrap(), 0, "empty server");
 
         store
-            .put(&blob_key(&"a".repeat(64)), b"12345".as_slice())
+            .put(
+                &revision_key(&"a".repeat(64), &"c".repeat(64)),
+                b"12345".as_slice(),
+            )
             .await
             .unwrap();
         store
-            .put(&blob_key(&"b".repeat(64)), b"1234567890".as_slice())
+            .put(
+                &revision_key(&"b".repeat(64), &"d".repeat(64)),
+                b"1234567890".as_slice(),
+            )
             .await
             .unwrap();
         assert_eq!(store.fleet_bytes().await.unwrap(), 15, "blobs only");

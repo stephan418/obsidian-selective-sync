@@ -59,6 +59,13 @@ impl ApiError {
         ApiError::simple(Status::BadRequest, "bad-id")
     }
 
+    /// 400 for a `files/:id/:rev` revision parameter that is not exactly
+    /// 64 lowercase hex chars, or does not match the sha256 of the
+    /// uploaded raw envelope bytes (§3).
+    pub fn bad_rev() -> ApiError {
+        ApiError::simple(Status::BadRequest, "bad-rev")
+    }
+
     /// 413 on the files routes: raw body over `MAX_FILE_BYTES`, or cut
     /// short by the Rocket limit above it.
     pub fn file_too_large() -> ApiError {
@@ -69,6 +76,13 @@ impl ApiError {
     /// fleet over `QUOTA_BYTES` (§6).
     pub fn quota_exceeded() -> ApiError {
         ApiError::simple(Status::PayloadTooLarge, "quota-exceeded")
+    }
+
+    /// 409 on a manifest commit: `base_version` is not the current
+    /// version - either the read pre-check or a lost CAS race against a
+    /// concurrent commit (or bootstrap).
+    pub fn stale_base() -> ApiError {
+        ApiError::simple(Status::Conflict, "stale-base")
     }
 
     /// 413 on `register/finish` (its §3 code for the uniform raw-body cap).
