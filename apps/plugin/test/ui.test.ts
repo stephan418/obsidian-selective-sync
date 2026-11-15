@@ -74,6 +74,26 @@ describe('SelectiveSyncSettingTab', () => {
     expect(row('Session').desc).toBe('Logged in');
   });
 
+  it('the remember-key policy has its surface — a toggle that says what it puts at rest (§13.44)', () => {
+    // The setting existed with NO row before this round (and the build
+    // defaulted it ON): the review's claim — decryption keys and the
+    // bearer token rest in data.json by DEFAULT, with nothing to see or
+    // flip. The toggle is the deliberate opt-in now.
+    const actions = makeActions();
+    const tab = new SelectiveSyncSettingTab(fakeApp, fakePlugin, actions);
+    tab.display();
+
+    const remember = row('Remember key on this device');
+    expect(remember.toggles[0].getValue()).toBe(true); // reflects the settings
+    expect(remember.desc).toContain('data.json'); // and says what lands there
+    expect(remember.desc).toContain('secret');
+
+    remember.toggles[0].fire(false);
+    expect(actions.setSettings).toHaveBeenCalledWith({ rememberKey: false });
+    remember.toggles[0].fire(true);
+    expect(actions.setSettings).toHaveBeenCalledWith({ rememberKey: true });
+  });
+
   it('typing the URL or username persists a trimmed patch', () => {
     const actions = makeActions();
     const tab = new SelectiveSyncSettingTab(fakeApp, fakePlugin, actions);

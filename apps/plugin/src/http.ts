@@ -114,7 +114,35 @@ export function serverUrlProblem(raw: string): string | null {
   return check.ok ? null : check.message;
 }
 
-const REDIRECT_STATUSES = new Set<number>([301, 302, 303, 307, 308]);
+/**
+ * The endpoint identity (review P1): trailing-slash-normalized, exactly
+ * the shape the issuer binding and the OPAQUE SYNC_SERVER_ID compare
+ * against — `https://host` and `https://host/` are the same server, and
+ * every binding check in the plugin answers with this one rule.
+ */
+export function normalizeServerUrl(raw: string): string {
+  return raw.replace(/\/+$/, '');
+}
+
+export const REDIRECT_STATUSES = new Set<number>([301, 302, 303, 307, 308]);
+
+/**
+ * A 3xx refused by the TRANSPORT itself (§13.43): the desktop host's
+ * `requestUrl` follows redirects Electron-side (`redirect: "follow"`)
+ * before any status reaches the plugin, so the client-level refusal
+ * never fires for them — and the enrollment credentials ride the
+ * followed hop. Transports that can surface the 3xx (the Node HTTP
+ * desktop transport, the live-suite fetch with `redirect: "manual"`)
+ * throw this the moment they see one: nothing is followed, nothing is
+ * forwarded. The ApiClient's refusal stays as belt-and-suspenders for
+ * any transport that surfaces a 3xx without refusing.
+ */
+export class TransportRedirectedError extends Error {
+  constructor(readonly status: number, readonly location: string | null) {
+    super(`the transport refused a redirect (HTTP ${status}${location ? ` → ${location}` : ''}) — credentials never follow one`);
+    this.name = 'TransportRedirectedError';
+  }
+}
 
 export class ApiFailureError extends Error {
   constructor(readonly failure: Failure) {
@@ -145,6 +173,60 @@ interface CallOptions {
 export interface WireEnvelope {
   iv: string;
   ct: string;
+}
+
+/** One stored revision in the reconciliation inventory (root §8): root §10's `GET /api/files` shape. */
+export interface StoredRevision {
+  id: string;
+  rev: string;
+  size: number;
+  /** Wall-clock seconds of the upload. */
+  modified: number;
+}
+
+/**
+ * The reconciliation inventory together with the storage service's own
+ * clock, read off the response's `Date` header in the same exchange that
+ * listed the stamps. The reclaim grace window may be measured ONLY against
+ * this clock (review P1): a device clock a day ahead must not see another
+ * device's fresh upload as a day old and delete it before its commit lands.
+ * `serverNow` is null when the header is absent or unparseable — then the
+ * engine performs no reclamation at all, rather than substitute any client
+ * clock.
+ */
+export interface ServerInventory {
+  rows: StoredRevision[];
+  /** The storage service's clock, unix seconds — null when unobservable. */
+  serverNow: number | null;
+}
+
+/** The storage clock off a response's `Date` header (RFC 7231); null when unobservable. */
+function serverClock(headers: Record<string, string>): number | null {
+  const raw = headerValue(headers, 'date');
+  if (raw === undefined || raw.length === 0) return null;
+  const at = Date.parse(raw);
+  if (!Number.isFinite(at)) return null;
+  return Math.floor(at / 1000);
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function malformedInventory(): ApiFailureError {
+  return new ApiFailureError({
+    kind: 'api',
+    status: 200,
+    code: 'malformed-inventory',
+  });
+}
+
+function malformedManifest(): ApiFailureError {
+  return new ApiFailureError({
+    kind: 'api',
+    status: 200,
+    code: 'malformed-manifest',
+  });
 }
 
 function asWireEnvelope(value: unknown): WireEnvelope {
@@ -217,15 +299,26 @@ export class ApiClient {
 
   /** Fetch manifest version + envelope; `null` envelope before the first commit (bootstrap at base 0). */
   async getManifest(token: string): Promise<{ version: number; envelope: WireEnvelope | null }> {
-    const body = await this.callJson<{ version?: unknown; envelope?: unknown }>('GET', '/api/manifest', {
+    const body = await this.callJson<unknown>('GET', '/api/manifest', {
       bearer: token,
     });
-    const version = typeof body.version === 'number' && Number.isFinite(body.version) ? body.version : 0;
-    const envelope =
-      body.envelope === null || body.envelope === undefined
-        ? null
-        : asWireEnvelope(body.envelope);
-    return { version, envelope };
+    // The server always answers BOTH fields — `{version: N, envelope: e|null}`.
+    // Anything less is not a manifest: `{}` parsed as "version 0, empty" would
+    // hand the reclamation duty a blank slate to judge every blob against
+    // (review P1) — a successful odd-shaped response is refused, never
+    // filled in with defaults. The version must be a u64-shaped count; the
+    // envelope key must exist (null is honest bootstrap; absent is malformed).
+    const rec = body !== null && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+    if (
+      typeof rec.version !== 'number' ||
+      !Number.isInteger(rec.version) ||
+      rec.version < 0 ||
+      !('envelope' in rec)
+    ) {
+      throw malformedManifest();
+    }
+    const envelope = rec.envelope === null ? null : asWireEnvelope(rec.envelope);
+    return { version: rec.version, envelope };
   }
 
   /** Commit the merged manifest: succeeds only if `base_version` matches; a raced commit answers `stale-base`. */
@@ -253,6 +346,36 @@ export class ApiClient {
   async deleteFile(token: string, id: string, rev: string): Promise<void> {
     this.requireFileAddress(id, rev);
     await this.callText('DELETE', `/api/files/${id}/${rev}`, { bearer: token });
+  }
+
+  // --- the reconciliation inventory (root §8, engine duty M4) --------------------
+
+  /** One stored revision as the server reports it (unix-second `modified`). */
+  async listFiles(token: string): Promise<ServerInventory> {
+    const res = await this.callText('GET', '/api/files', { bearer: token });
+    const body: unknown = res.text ? JSON.parse(res.text) : {};
+    if (!Array.isArray(body)) {
+      throw malformedInventory();
+    }
+    const out: StoredRevision[] = [];
+    for (const row of body) {
+      const rec = row !== null && typeof row === 'object' ? (row as Record<string, unknown>) : {};
+      if (
+        typeof rec.id !== 'string' ||
+        typeof rec.rev !== 'string' ||
+        !isHex64(rec.id) ||
+        !isHex64(rec.rev) ||
+        !isCount(rec.size) ||
+        !isCount(rec.modified)
+      ) {
+        // Same defense as the manifest decoder (§13.17): the inventory
+        // names blobs the engine will address — a malformed row would
+        // smuggle a crafted id into a DELETE.
+        throw malformedInventory();
+      }
+      out.push({ id: rec.id, rev: rec.rev, size: rec.size, modified: rec.modified });
+    }
+    return { rows: out, serverNow: serverClock(res.headers) };
   }
 
   // --- the file-address gate (P2 hardening) ------------------------------------
@@ -299,6 +422,12 @@ export class ApiClient {
         body: opts.rawBody !== undefined ? opts.rawBody : opts.body === undefined ? undefined : JSON.stringify(opts.body),
       });
     } catch (e) {
+      // §13.43: an in-transport refusal keeps its typed shape — the
+      // transport refused the redirect BEFORE any second hop, and the
+      // caller sees `redirected`, never an unrelated network fault.
+      if (e instanceof TransportRedirectedError) {
+        throw new ApiFailureError({ kind: 'transport-refused', code: 'redirected', message: e.message });
+      }
       throw new ApiFailureError({
         kind: 'network',
         message: e instanceof Error ? e.message : String(e),

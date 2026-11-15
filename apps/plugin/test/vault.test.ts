@@ -48,6 +48,18 @@ describe('conflictCopyPath (root §9)', () => {
     const b = conflictCopyPath('a.md', 'feed0002', 0);
     expect(a).not.toBe(b);
   });
+
+  it('disambiguates same-second same-device landings with a counter (§13.38)', () => {
+    const plain = conflictCopyPath('notes/plan.md', 'cafe0001', 1_700_000_000);
+    expect(plain).toMatch(/^notes\/plan \((sync-conflict cafe0001 \d{8}-\d{6})\)\.md$/);
+    const second = conflictCopyPath('notes/plan.md', 'cafe0001', 1_700_000_000, 2);
+    // the marker stays parseable-honest: the count rides inside the parens
+    expect(second).toBe(plain.replace(/\)(\.md)$/, ' 2)$1'));
+    const third = conflictCopyPath('notes/plan.md', 'cafe0001', 1_700_000_000, 3);
+    expect(third).not.toBe(second);
+    // and the default arity is unchanged for every existing caller
+    expect(conflictCopyPath('notes/plan.md', 'cafe0001', 1_700_000_000, 0)).toBe(plain);
+  });
 });
 
 describe('MemoryVault fixture', () => {

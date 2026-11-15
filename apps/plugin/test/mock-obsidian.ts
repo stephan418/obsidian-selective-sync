@@ -57,8 +57,32 @@ export class TextComponent {
   }
 }
 
-export class ButtonComponent {
-  private listener: (() => void) | null = null;
+/** A recorded toggle (M5's auto-sync row). `fire` is the host's flip. */
+export class ToggleComponent {
+  private listener: ((value: boolean) => void) | null = null;
+  private value = false;
+
+  setValue(value: boolean): this {
+    this.value = value;
+    return this;
+  }
+
+  getValue(): boolean {
+    return this.value;
+  }
+
+  onChange(cb: (value: boolean) => void): this {
+    this.listener = cb;
+    return this;
+  }
+
+  fire(value: boolean): void {
+    this.setValue(value);
+    this.listener?.(value);
+  }
+}
+
+export class ButtonComponent {  private listener: (() => void) | null = null;
   buttonText = '';
   isCta = false;
 
@@ -96,6 +120,7 @@ export class Setting {
   desc = '';
   texts: TextComponent[] = [];
   buttons: ButtonComponent[] = [];
+  toggles: ToggleComponent[] = [];
 
   constructor(readonly containerEl: unknown) {
     Setting.all.push(this);
@@ -122,6 +147,13 @@ export class Setting {
     const button = new ButtonComponent(this.containerEl);
     this.buttons.push(button);
     cb(button);
+    return this;
+  }
+
+  addToggle(cb: (toggle: ToggleComponent) => void): this {
+    const toggle = new ToggleComponent();
+    this.toggles.push(toggle);
+    cb(toggle);
     return this;
   }
 
@@ -197,6 +229,39 @@ export class Plugin {
   }
 
   async onload(): Promise<void> {}
+
+  onunload(): void {}
+
+  // --- the M5 surfaces: recorded ribbon/command/status bar ------------------------
+
+  /** Recorded ribbon clicks — `.fire()` is the host's click. */
+  addRibbonIcon(icon: string, title: string, cb: () => void): { icon: string; title: string; fire: () => void } {
+    this.ribbons.push({ icon, title, fire: cb });
+    return { icon, title, fire: cb };
+  }
+
+  /** Recorded palette commands — `.callback()` is the host's invocation. */
+  addCommand(command: { id: string; name: string; callback: () => void }): {
+    id: string;
+    name: string;
+    callback: () => void;
+  } {
+    this.commands.push({ id: command.id, name: command.name, callback: command.callback });
+    return { id: command.id, name: command.name, callback: command.callback };
+  }
+
+  /** The status bar slot: text is recorded for assertions. */
+  addStatusBarItem(): { setText: (text: string) => void; text: string } {
+    const item = { text: '', setText(text: string): void {
+      item.text = text;
+    } };
+    this.statusBar = item;
+    return item;
+  }
+
+  readonly ribbons: Array<{ icon: string; title: string; fire: () => void }> = [];
+  readonly commands: Array<{ id: string; name: string; callback: () => void }> = [];
+  statusBar: { setText: (text: string) => void; text: string } | null = null;
 }
 
 // --- the file-menu surface (M3's selection wiring) --------------------------------
@@ -252,6 +317,99 @@ export class Workspace {
       cb(menu, { path });
     }
     return menu;
+  }
+}
+
+/**
+ * The vault event seam (M5's watcher): records `EventRef` subscriptions on
+ * create/modify/delete/rename. `fire*` is the host's event. The adapter
+ * surface the engine touches (`getAbstractFileByPath`) answers "no such
+ * file" unless a test plants one.
+ */
+export class MockVault {
+  readonly listeners: Record<string, Array<(file: { path: string }, oldPath?: string) => void>> = {};
+  readonly planted = new Map<string, TFile>();
+  /**
+   * §13.43's filesystem honesty: a real host's `vault.create()` ENOENTs
+   * when a parent folder does not exist, and `createFolder` makes the
+   * chain. The mock models both, so the adapter's folder-walk is
+   * provable off-host; content lives in these maps (seeded files with
+   * no entry read as '', exactly like the host's newly-created empty
+   * files).
+   */
+  readonly folders = new Set<string>();
+  readonly contents = new Map<string, string>();
+  readonly binaries = new Map<string, Uint8Array>();
+  readonly createdFolders: string[] = [];
+
+  on(name: string, cb: (file: { path: string }, oldPath?: string) => void): unknown {
+    (this.listeners[name] ??= []).push(cb);
+    return { name, cb };
+  }
+
+  getAbstractFileByPath(path: string): TFile | null {
+    return this.planted.get(path) ?? null;
+  }
+
+  fireCreate(path: string): void {
+    for (const cb of this.listeners['create'] ?? []) cb({ path });
+  }
+
+  fireModify(path: string): void {
+    for (const cb of this.listeners['modify'] ?? []) cb({ path });
+  }
+
+  fireDelete(path: string): void {
+    for (const cb of this.listeners['delete'] ?? []) cb({ path });
+  }
+
+  fireRename(oldPath: string, newPath: string): void {
+    for (const cb of this.listeners['rename'] ?? []) cb({ path: newPath }, oldPath);
+  }
+
+  async createFolder(path: string): Promise<void> {
+    if (this.folders.has(path) || this.planted.has(path)) {
+      throw new Error(`Folder already exists: ${path}`);
+    }
+    this.folders.add(path);
+    this.createdFolders.push(path);
+  }
+
+  async create(path: string, contents: string): Promise<TFile> {
+    if (this.planted.has(path)) {
+      throw new Error(`File already exists: ${path}`);
+    }
+    const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
+    if (dir !== '' && !this.folders.has(dir)) {
+      throw new Error(`ENOENT: no such directory: ${dir}`); // the host's create() without parents
+    }
+    const file = new TFile(path);
+    this.planted.set(path, file);
+    await this.modify(file, contents);
+    return file;
+  }
+
+  async modify(file: TFile, contents: string): Promise<void> {
+    if (!this.planted.has(file.path)) {
+      throw new Error(`File does not exist: ${file.path}`);
+    }
+    this.contents.set(file.path, contents);
+    this.binaries.set(file.path, new TextEncoder().encode(contents));
+  }
+
+  async read(file: TFile): Promise<string> {
+    if (!this.planted.has(file.path)) {
+      throw new Error(`File does not exist: ${file.path}`);
+    }
+    return this.contents.get(file.path) ?? '';
+  }
+
+  async readBinary(file: TFile): Promise<ArrayBuffer> {
+    if (!this.planted.has(file.path)) {
+      throw new Error(`File does not exist: ${file.path}`);
+    }
+    const bytes = this.binaries.get(file.path) ?? new TextEncoder().encode('');
+    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
   }
 }
 

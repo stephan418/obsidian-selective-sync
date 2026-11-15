@@ -1,7 +1,8 @@
 import type { SyncApi } from '../src/engine';
-import type { Transport, TransportRequest, TransportResponse, WireEnvelope } from '../src/http';
-import { ApiFailureError } from '../src/http';
+import type { ServerInventory, Transport, TransportRequest, TransportResponse, WireEnvelope } from '../src/http';
+import { ApiFailureError, REDIRECT_STATUSES, TransportRedirectedError } from '../src/http';
 import type { Persistence } from '../src/state';
+import type { Bytes } from '../src/crypto';
 
 /** In-memory persistence — proves save/load behavior without a host. */
 export class MemoryPersistence implements Persistence {
@@ -27,6 +28,13 @@ export class MemoryVault {
     return this.files.has(path) ? this.files.get(path)! : null;
   }
 
+  // §13.43: memory stores text; the raw bytes are the exact UTF-8 of it —
+  // a strict decode round-trips byte-identically
+  async readBytes(path: string): Promise<Bytes | null> {
+    const text = await this.read(path);
+    return text === null ? null : new TextEncoder().encode(text);
+  }
+
   async write(path: string, contents: string): Promise<void> {
     this.files.set(path, contents);
   }
@@ -34,6 +42,22 @@ export class MemoryVault {
   async remove(path: string): Promise<void> {
     this.files.delete(path);
     this.removals.push(path);
+  }
+
+  // §13.42: the ad-hoc compare-and-write used by the sync landing loops —
+  // memory has no host races, so a plain guarded mutation is exact
+  async writeIfUnchanged(path: string, expected: string | null, contents: string): Promise<boolean> {
+    const current = await this.read(path);
+    if (current !== expected) return false;
+    await this.write(path, contents);
+    return true;
+  }
+
+  async removeIfUnchanged(path: string, expected: string): Promise<boolean> {
+    const current = await this.read(path);
+    if (current !== expected) return false;
+    await this.remove(path);
+    return true;
   }
 }
 
@@ -48,6 +72,12 @@ export class FakeSyncServer implements SyncApi {
   manifestVersion = 0;
   manifestEnvelope: WireEnvelope | null = null;
   readonly blobs = new Map<string, string>(); // `${id}/${rev}` → raw envelope
+  /** `${id}/${rev}` → server-side modification stamp (unix seconds). */
+  readonly modified = new Map<string, number>();
+  /** The server's clock — uploads stamp it; tests backdate with it. */
+  clock: () => number = () => 1_700_000_000;
+  /** Models a response with no observable Date header: the clock reads null. */
+  hideServerClock = false;
   deletions: Array<{ id: string; rev: string }> = [];
   /** Revs that "were cleaned up": GET answers 404 like the real store. */
   readonly vanishedRevs = new Set<string>();
@@ -102,13 +132,34 @@ export class FakeSyncServer implements SyncApi {
     if (failure !== undefined) {
       throw new ApiFailureError({ kind: 'api', status: failure, code: failure === 413 ? 'file-too-large' : 'upload-failed' });
     }
+    if (this.blobs.has(`${id}/${rev}`)) {
+      return; // create-or-free: an identical re-PUT neither restamps nor rewrites
+    }
     this.blobs.set(`${id}/${rev}`, rawBody);
+    this.modified.set(`${id}/${rev}`, this.clock());
   }
 
   async deleteFile(token: string, id: string, rev: string): Promise<void> {
     void token;
     this.blobs.delete(`${id}/${rev}`);
     this.deletions.push({ id, rev });
+  }
+
+  /** The reconciliation inventory — same shape the real route answers, stamped and read by the same service clock. */
+  async listFiles(token: string): Promise<ServerInventory> {
+    void token;
+    const rows = [...this.blobs.entries()]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([key, raw]) => {
+        const [id, rev] = key.split('/');
+        return { id, rev, size: raw.length, modified: this.modified.get(key) ?? this.clock() };
+      });
+    return { rows, serverNow: this.hideServerClock ? null : this.clock() };
+  }
+
+  /** Age one row past the reclaim window without touching its bytes. */
+  backdate(id: string, rev: string, secondsAgo: number): void {
+    this.modified.set(`${id}/${rev}`, this.clock() - secondsAgo);
   }
 
   /** Stage a committed manifest entry: upload the blob, return shape for the test builder. */
@@ -120,11 +171,19 @@ export class FakeSyncServer implements SyncApi {
 /** Plain `fetch` — the live suite's Transport against the spawned server. */
 export class FetchTransport implements Transport {
   async request(req: TransportRequest): Promise<TransportResponse> {
+    // §13.43: redirects refused IN the transport — `manual` surfaces the
+    // 3xx here instead of the network stack following it (the review
+    // reproduced the default follow forwarding an enrollment header
+    // cross-origin), and the refusal throws before a second hop happens.
     const res = await fetch(req.url, {
       method: req.method,
       headers: req.headers,
       body: req.body,
+      redirect: 'manual',
     });
+    if (REDIRECT_STATUSES.has(res.status)) {
+      throw new TransportRedirectedError(res.status, res.headers.get('location'));
+    }
     const headers: Record<string, string> = {};
     res.headers.forEach((value, key) => {
       headers[key.toLowerCase()] = value;

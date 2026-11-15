@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { ApiFailureError, ApiClient, headerValue, serverUrlProblem, validateServerUrl } from '../src/http';
-import { StubTransport } from './fixtures';
+import { TransportRedirectedError } from '../src/http';
+import { FetchTransport, StubTransport } from './fixtures';
 
 // The wire rules (plan §3): bearer on data routes, the enrollment-token
 // header on registration, JSON bodies everywhere, `{"error": <code>}`
@@ -161,6 +162,56 @@ describe('transport security gate (P1)', () => {
   });
 });
 
+describe('redirects refused in the transport itself (§13.43)', () => {
+  it('FetchTransport sees the 3xx and throws before any second hop — manual, never followed', async () => {
+    // The review's leg: the desktop's requestUrl follows a redirect at
+    // the Electron layer (and the live-suite transport's `fetch` follow
+    // surfaced the same hole), forwarding the enrollment header
+    // cross-origin. `redirect: "manual"` hands the 3xx to THIS code, and
+    // the refusal fires before a second request can exist.
+    const hops: Array<{ url: string; redirect: unknown }> = [];
+    const fakeFetch = vi.fn(async (url: string, init?: { redirect?: string }) => {
+      hops.push({ url, redirect: init?.redirect });
+      return new Response('', { status: 307, headers: { Location: 'http://attacker.example/catch' } });
+    });
+    vi.stubGlobal('fetch', fakeFetch);
+
+    let caught: unknown = 'no throw — the 3xx was followed or swallowed';
+    try {
+      await new FetchTransport().request({
+        method: 'POST',
+        url: `${BASE}/api/enrollment/register`,
+        headers: { 'X-Registration-Token': 'bootstrap-secret' },
+        body: '{"request":"r"}',
+      });
+    } catch (e) {
+      caught = e;
+    }
+    vi.unstubAllGlobals();
+
+    expect(caught).toBeInstanceOf(TransportRedirectedError);
+    const refused = caught as TransportRedirectedError;
+    expect(refused.status).toBe(307);
+    expect(refused.location).toBe('http://attacker.example/catch');
+    expect(fakeFetch).toHaveBeenCalledTimes(1); // exactly one hop — the credential never followed
+    expect(hops[0].redirect).toBe('manual'); // the network stack itself was told not to follow
+  });
+
+  it('an ApiClient over a refusing transport keeps the typed failure — redirected, never a network fault', async () => {
+    const fakeFetch = vi.fn(async () => new Response('', { status: 302, headers: { Location: 'http://attacker.example/other' } }));
+    vi.stubGlobal('fetch', fakeFetch);
+    try {
+      const api = new ApiClient(new FetchTransport(), BASE);
+      await expect(api.loginStart('ke1')).rejects.toMatchObject({
+        failure: { kind: 'transport-refused', code: 'redirected' },
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(fakeFetch).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('data routes (M2: manifest + file revisions)', () => {
   const RAW_ENVELOPE = '{"iv":"aXY=","ct":"Y3Q="}';
 
@@ -183,6 +234,39 @@ describe('data routes (M2: manifest + file revisions)', () => {
     const api = new ApiClient(stub, BASE);
     await expect(api.getManifest('tk')).rejects.toMatchObject({
       failure: { kind: 'api', code: 'malformed-envelope' },
+    });
+  });
+
+  it('refuses a manifest body missing its fields — `{}` is never an empty manifest (P1)', async () => {
+    // The server always answers BOTH fields. A forgiving parse turned any
+    // odd-shaped 200 — `{}` included — into "version 0, empty manifest":
+    // the blank slate the reclamation duty judged every blob against and
+    // deleted them. Those bodies are the typed refusal now, never defaults.
+    const bad = [
+      '{}', // the review's exact case
+      '{"envelope":null}', // no version
+      '{"version":0}', // no envelope key
+      '{"version":1.5,"envelope":null}', // not an integer count
+      '{"version":-1,"envelope":null}',
+      '{"version":"2","envelope":null}',
+      '{"version":2}', // the envelope key is required at every version, not just bootstrap
+      'null',
+      '"a string body"',
+    ];
+    for (const text of bad) {
+      const stub = new StubTransport([{ status: 200, text }]);
+      const api = new ApiClient(stub, BASE);
+      await expect(api.getManifest('tk')).rejects.toMatchObject({
+        failure: { kind: 'api', status: 200, code: 'malformed-manifest' },
+      });
+    }
+    // the honest shapes keep their exact meaning
+    const bootstrap = new StubTransport([{ status: 200, text: '{"version":0,"envelope":null}' }]);
+    expect(await new ApiClient(bootstrap, BASE).getManifest('tk')).toEqual({ version: 0, envelope: null });
+    const served = new StubTransport([{ status: 200, text: '{"version":3,"envelope":{"iv":"aXY=","ct":"Y3Q="}}' }]);
+    expect(await new ApiClient(served, BASE).getManifest('tk')).toEqual({
+      version: 3,
+      envelope: { iv: 'aXY=', ct: 'Y3Q=' },
     });
   });
 
@@ -281,5 +365,77 @@ describe('file-address gate (P2): ids and revs are exactly 64 lowercase hex', ()
       }
     }
     expect(stub.requests).toHaveLength(0);
+  });
+});
+
+describe('reconciliation inventory (M4): GET /api/files', () => {
+  const row = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+    id: 'a'.repeat(64),
+    rev: 'b'.repeat(64),
+    size: 12,
+    modified: 1_700_000_000,
+    ...over,
+  });
+  const ROWS = [row(), row({ id: 'c'.repeat(64), rev: 'd'.repeat(64), size: 0, modified: 0 })];
+  const INVENTORY = JSON.stringify(ROWS);
+  const HTTP_DATE = 'Tue, 04 Jul 2023 12:00:00 GMT'; // RFC 7231 — the storage service's clock
+  const HTTP_DATE_SECONDS = 1_688_472_000;
+
+  it('parses a valid inventory, bearer attached, and reads the storage clock off the Date header', async () => {
+    const stub = new StubTransport([{ status: 200, text: INVENTORY, headers: { Date: HTTP_DATE } }]);
+    const api = new ApiClient(stub, BASE);
+
+    expect(await api.listFiles('tk')).toEqual({
+      rows: [
+        { id: 'a'.repeat(64), rev: 'b'.repeat(64), size: 12, modified: 1_700_000_000 },
+        { id: 'c'.repeat(64), rev: 'd'.repeat(64), size: 0, modified: 0 },
+      ],
+      serverNow: HTTP_DATE_SECONDS,
+    });
+    const req = stub.last();
+    expect(req.method).toBe('GET');
+    expect(req.url).toBe(`${BASE}/api/files`);
+    expect(req.headers.Authorization).toBe('Bearer tk');
+  });
+
+  it('no observable storage clock reads null — absent and unparseable Date headers alike', async () => {
+    const cases: Array<Record<string, string>> = [
+      {}, // no Date header at all
+      { date: 'definitely not a date' }, // present but garbage
+      { date: '' }, // present but empty
+    ];
+    for (const headers of cases) {
+      const stub = new StubTransport([{ status: 200, text: INVENTORY, headers }]);
+      const api = new ApiClient(stub, BASE);
+      const out = await api.listFiles('tk');
+      expect(out.rows).toHaveLength(2); // the rows still parse — the engine refuses to reclaim, not to read
+      expect(out.serverNow).toBeNull();
+    }
+  });
+
+  it('refuses every malformed row — ids and revs the engine will address in a DELETE', async () => {
+    const bad = [
+      'null', // a JSON body that is not an array
+      JSON.stringify([null]),
+      JSON.stringify(['a string row']),
+      JSON.stringify([row({ id: 'A'.repeat(64) })]), // uppercase id
+      JSON.stringify([row({ id: 'short' })]),
+      JSON.stringify([row({ id: 'g'.repeat(64) })]), // not hex
+      JSON.stringify([row({ rev: `../${'a'.repeat(64)}` })]), // the crafted-rev shape (§13.17)
+      JSON.stringify([row({ rev: 'b'.repeat(63) })]),
+      JSON.stringify([row({ size: '12' })]),
+      JSON.stringify([row({ size: -1 })]),
+      JSON.stringify([{}]), // missing every field
+      JSON.stringify([row({ id: undefined })]), // JSON drops the key entirely
+      JSON.stringify([row({ modified: -1 })]),
+      JSON.stringify([row({ modified: 'x' })]),
+    ];
+    for (const body of bad) {
+      const stub = new StubTransport([{ status: 200, text: body }]);
+      const api = new ApiClient(stub, BASE);
+      await expect(api.listFiles('tk')).rejects.toMatchObject({
+        failure: { kind: 'api', status: 200, code: 'malformed-inventory' },
+      });
+    }
   });
 });

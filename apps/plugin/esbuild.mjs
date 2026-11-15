@@ -11,7 +11,7 @@ const options = {
   format: 'cjs',
   target: 'es2018',
   outfile: 'main.js',
-  external: ['obsidian'],
+  external: ['obsidian', 'http', 'https'], // §13.43: the desktop transport requires Node's own HTTP modules
   logLevel: 'info',
 };
 

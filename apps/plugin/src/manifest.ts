@@ -43,10 +43,24 @@ export interface ManifestEntry {
 export interface DecryptedManifest {
   schema: 1;
   entries: Record<string, ManifestEntry>;
+  /**
+   * The SHARED recovery boundary of this manifest lineage (§13.29): the
+   * storage service's clock at the moment the lineage was born — a fresh
+   * fleet's bootstrap, or a recovery from a lost manifest. A revision
+   * stamped strictly before it predates the manifest's history and is
+   * recovery data, never reclamation garbage. Null until a device that
+   * knows a boundary commits one in (a bootstrap capture, or an adoption);
+   * a null epoch means "no device has published a boundary" — the duty
+   * adopts one at its own observation (§13.29) rather than delete against
+   * the unknown. Older builds decode this envelope and simply drop the
+   * field: unknown top-level fields never fail them (their hole, not this
+   * build's).
+   */
+  recoveryEpoch: number | null;
 }
 
 export function newManifest(): DecryptedManifest {
-  return { schema: 1, entries: {} };
+  return { schema: 1, entries: {}, recoveryEpoch: null };
 }
 
 // --- codec ---------------------------------------------------------------------------
@@ -83,13 +97,24 @@ function coerceManifest(value: unknown, version: number): DecryptedManifest {
   const rec = value as Record<string, unknown>;
   if (rec.schema !== 1) throw failure;
   if (rec.entries === null || typeof rec.entries !== 'object') throw failure;
+  // §13.29: the shared recovery boundary rides the same trust boundary as
+  // the entries — null/absent is honest "no boundary published"; a garbage
+  // epoch (negative, fractional, non-numeric) is a refusal, never a guess.
+  const recoveryEpoch = coerceEpoch(rec.recoveryEpoch);
   const entries: Record<string, ManifestEntry> = {};
   for (const [id, raw] of Object.entries(rec.entries as Record<string, unknown>)) {
     const entry = coerceEntry(id, raw, version);
     if (entry === null) throw failure;
     entries[id] = entry;
   }
-  return { schema: 1, entries };
+  return { schema: 1, entries, recoveryEpoch };
+}
+
+/** The manifest's shared recovery boundary (§13.29): a finite non-negative count, or honestly absent. */
+function coerceEpoch(value: unknown): number | null {
+  if (value === undefined || value === null) return null;
+  if (!isCount(value)) throw new CryptoError('manifest plaintext has the wrong shape');
+  return value;
 }
 
 // P2 hardening: a buggy or compromised peer holds the manifest key and can
@@ -227,7 +252,7 @@ export function deselectFile(
 function putEntry(manifest: DecryptedManifest, entry: ManifestEntry): DecryptedManifest {
   const entries = { ...manifest.entries };
   entries[entry.id] = entry;
-  return { schema: 1, entries };
+  return { schema: 1, entries, recoveryEpoch: manifest.recoveryEpoch };
 }
 
 // --- compaction (§13.6: every commit; §13.5: the compacting device's clock) ---------
@@ -263,7 +288,18 @@ export function compactManifest(
       changed = true;
     }
   }
-  return changed ? { schema: 1, entries } : manifest;
+  return changed ? { schema: 1, entries, recoveryEpoch: manifest.recoveryEpoch } : manifest;
+}
+
+/**
+ * Publish a locally-known boundary into a manifest that lacks one (§13.29):
+ * a bootstrap capture or an adoption becomes fleet truth at the next
+ * commit. A manifest that already carries a boundary is returned untouched —
+ * a published epoch is never rewritten from a device's local view.
+ */
+export function withRecoveryEpoch(manifest: DecryptedManifest, epoch: number | null): DecryptedManifest {
+  if (manifest.recoveryEpoch !== null || epoch === null) return manifest;
+  return { ...manifest, recoveryEpoch: epoch };
 }
 
 // --- rollback defense (root §8) -------------------------------------------------------

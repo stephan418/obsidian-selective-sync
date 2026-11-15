@@ -2,3 +2,15 @@ target
 data
 .git
 .env
+# Terraform material never enters the build context (the review's claim:
+# `COPY . .` picked up terraform/ when present). `terraform.tfstate` and
+# `*.tfvars` hold the storage credentials and the registration token —
+# and the production posture feeds the OPAQUE setup through a variable,
+# which makes the state secret-grade too.
+terraform
+.terraform
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.*
+*.tfplan

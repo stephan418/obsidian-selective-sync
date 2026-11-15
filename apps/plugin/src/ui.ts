@@ -57,6 +57,8 @@ export function syncReportMessage(report: RunReport): string {
       return 'Sync aborted: referenced revisions kept vanishing mid-run (re-pulled and retried, still racing). Try again shortly.';
     case 'aborted-stale':
       return 'Sync aborted: another device kept winning the commit race — this device retried the merge five times. Try again shortly.';
+    case 'cancelled':
+      return 'Sync cancelled — the plugin was disabled mid-run. Nothing further was changed; the next run picks up where it stopped.';
     case 'failed':
       return 'Sync failed.';
   }
@@ -66,6 +68,7 @@ export function syncReportMessage(report: RunReport): string {
   if (report.tombstoned > 0) counts.push(`${report.tombstoned} deleted`);
   if (report.deselected > 0) counts.push(`${report.deselected} deselected`);
   if (report.removed > 0) counts.push(`${report.removed} removed`);
+  if (report.reclaimed > 0) counts.push(`${report.reclaimed} reclaimed`);
   if (counts.length > 0) parts.push(counts.join(', ') + '.');
   if (report.conflicts.length > 0) {
     parts.push(`${report.conflicts.length} conflict${report.conflicts.length === 1 ? '' : 's'} kept as copies: ${report.conflicts.join(', ')}.`);
@@ -301,6 +304,30 @@ export class SelectiveSyncSettingTab extends PluginSettingTab {
       .addText((text) =>
         text.setValue(settings.username).onChange((value) => {
           void this.actions.setSettings({ username: value.trim() });
+        }),
+      );
+
+    new Setting(containerEl)
+      .setName('Sync automatically')
+      .setDesc('Watch synced files and run a short moment after the vault goes quiet. Off means only “Sync now”.')
+      .addToggle((toggle) =>
+        toggle.setValue(settings.autoSync).onChange((value) => {
+          void this.actions.setSettings({ autoSync: value });
+        }),
+      );
+
+    // §13.44: the remember policy finally has a SURFACE — the setting
+    // existed (and the pre-round-14 build defaulted it on) with no way
+    // to see or change it. Off is the default: the toggle is the
+    // deliberate opt-in that puts decryption keys at rest.
+    new Setting(containerEl)
+      .setName('Remember key on this device')
+      .setDesc(
+        'Store the decryption keys and session token in this device’s data.json. Off (default) means a password prompt on every vault reopen. On means data.json — and any vault backup containing it — is a secret: guard it like a password manager export.',
+      )
+      .addToggle((toggle) =>
+        toggle.setValue(settings.rememberKey).onChange((value) => {
+          void this.actions.setSettings({ rememberKey: value });
         }),
       );
 

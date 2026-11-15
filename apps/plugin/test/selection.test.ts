@@ -49,9 +49,15 @@ describe('SelectionOps', () => {
   it('rows(): tracked snapshot paths with pendings folded in, sorted', async () => {
     const { ops, state } = await rig();
 
+    await state.settle(
+      {
+        'notes/tracked.md': { id: 'a'.repeat(64), hash: 'b'.repeat(64), version: 1, rev: 'c'.repeat(64) },
+        'z/last.md': { id: 'd'.repeat(64), hash: 'e'.repeat(64), version: 1, rev: 'f'.repeat(64) },
+      },
+      1,
+      [],
+    );
     await state.update((d) => {
-      d.snapshot['notes/tracked.md'] = { id: 'a'.repeat(64), hash: 'b'.repeat(64), version: 1, rev: 'c'.repeat(64) };
-      d.snapshot['z/last.md'] = { id: 'd'.repeat(64), hash: 'e'.repeat(64), version: 1, rev: 'f'.repeat(64) };
       d.pendingSelections['notes/pending.md'] = true;
     });
 
@@ -64,8 +70,12 @@ describe('SelectionOps', () => {
 
   it('a tracked path with a queued deselect shows both facts', async () => {
     const { ops, state } = await rig();
+    await state.settle(
+      { 'notes/gone.md': { id: 'a'.repeat(64), hash: 'b'.repeat(64), version: 1, rev: 'c'.repeat(64) } },
+      1,
+      [],
+    );
     await state.update((d) => {
-      d.snapshot['notes/gone.md'] = { id: 'a'.repeat(64), hash: 'b'.repeat(64), version: 1, rev: 'c'.repeat(64) };
       d.pendingSelections['notes/gone.md'] = false;
     });
     expect(ops.rows()[0]).toEqual({ path: 'notes/gone.md', tracked: true, pending: false });

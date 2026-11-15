@@ -126,6 +126,26 @@ export async function sha256Hex(input: Bytes | string): Promise<string> {
   return hexEncode(new Uint8Array(digest));
 }
 
+/**
+ * The text-only ingress (§13.43): the sync pipeline carries UTF-8 text
+ * end to end — every hash, envelope, and conflict copy assumes it — and
+ * a byte stream that is NOT valid UTF-8 (an attachment, a picture) is a
+ * typed refusal, never a silently-replacing decode: `TextDecoder` with
+ * `fatal: false` substitutes U+FFFD for undecodable sequences, and the
+ * review reproduced a PNG "syncing" to different bytes exactly that
+ * way. Strict here means every ingress: local reads, remote blobs, and
+ * the selection gate all land or refuse on the same rule.
+ */
+export function decodeStrictText(bytes: Bytes, context: string): string {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    throw new CryptoError(
+      `${context} is not valid UTF-8 text — the sync pipeline is text-only; deselect the file rather than sync it`,
+    );
+  }
+}
+
 /** The HKDF labels — app constants; rotating one is a re-encrypt-everything event (plan §5). */
 const LABEL_BLOB = 'blob-encryption-v1';
 const LABEL_MANIFEST = 'manifest-encryption-v1';

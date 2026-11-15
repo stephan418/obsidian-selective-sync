@@ -53,7 +53,7 @@ function staged(manifest: DecryptedManifest, path: string, version: number, devi
 
 describe('manifest codec', () => {
   it('bootstraps empty with the frozen schema', () => {
-    expect(newManifest()).toEqual({ schema: 1, entries: {} });
+    expect(newManifest()).toEqual({ schema: 1, entries: {}, recoveryEpoch: null });
   });
 
   it('encrypts → decrypts round-trip with the committed version bound as AAD', async () => {

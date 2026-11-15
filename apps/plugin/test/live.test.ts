@@ -31,6 +31,11 @@ import { LiveConfig, liveConfig } from './live';
 // and the manifest bootstraps at base 0 and commits through the CAS. The
 // server process is managed by `mise run test-live` (SELECTIVE_SYNC_LIVE=1
 // + the live env vars); a default `mise run test` stays skipped, with a note.
+// M3 legs: the engine's decision table on the wire — bootstrap adoption,
+// push → commit, supersession cleanup, the forced same-base race. M4 legs:
+// two-client semantics — deselect → sever propagation, tombstone
+// propagation, delete-vs-edit conflict copies, and the reconciliation
+// inventory's reclaim window against the server's own stamping.
 
 const cfg = liveConfig();
 
@@ -337,6 +342,7 @@ live('live suite vs the real server binary', () => {
         getFile: (token: string, id: string, rev: string) => inner.getFile(token, id, rev),
         putFile: (token: string, id: string, rev: string, raw: string) => inner.putFile(token, id, rev, raw),
         deleteFile: (token: string, id: string, rev: string) => inner.deleteFile(token, id, rev),
+        listFiles: (token: string) => inner.listFiles(token),
       };
       return wrapped;
     };
@@ -373,5 +379,121 @@ live('live suite vs the real server binary', () => {
     // the base advanced by exactly two commits: the winner's, the loser's re-merge
     const served = await api().getManifest(firstSession!.token);
     expect(served.version).toBe(6);
+  });
+
+  // ---- M4: remote & lifecycle semantics -----------------------------------------------------
+
+  it('deselect propagation: the walking-away device keeps its copy, the other severs cleanly', async () => {
+    // both devices adopt the current truth (race/a.md included)
+    const p = await engineRig('feed0003');
+    await p.engine.run(await liveSession());
+    const q = await engineRig('beef0002');
+    await q.engine.run(await liveSession());
+    const raceA = q.state.snapshot['race/a.md'];
+    expect(raceA).toBeDefined();
+
+    // Q walks away: the deselection commits and compacts the entry out
+    await q.state.update((d) => {
+      d.pendingSelections['race/a.md'] = false;
+    });
+    const walk = await q.engine.run(await liveSession());
+
+    expect(walk.outcome).toBe('committed');
+    expect(walk.version).toBe(7);
+    expect(walk.deselected).toBe(1);
+    expect(q.vault.files.get('race/a.md')).toBe('from-a'); // Q's copy kept
+    expect(q.state.snapshot['race/a.md']).toBeUndefined();
+    // the deselection's cleanup deleted the revision server-side
+    await expect(
+      api().getFile(firstSession!.token, raceA.id, raceA.rev),
+    ).rejects.toMatchObject({ failure: { status: 404, code: 'not-found' } });
+
+    // P's next run sees the entry gone from the manifest: a sever, not a loss
+    const severed = await p.engine.run(await liveSession());
+    expect(severed.outcome).toBe('clean');
+    expect(severed.errors).toEqual([]);
+    expect(p.vault.files.get('race/a.md')).toBe('from-a'); // P's copy kept too
+    expect(p.state.snapshot['race/a.md']).toBeUndefined();
+    expect(p.state.highWaterVersion).toBe(7);
+  });
+
+  it('tombstone propagation: a deletion on one device removes the file on the other', async () => {
+    const p = await engineRig('feed0004');
+    await p.engine.run(await liveSession());
+    const q = await engineRig('feed0005');
+    await q.engine.run(await liveSession()); // both converge first
+    expect(q.vault.files.get('notes/other.md')).toBe('other file body v2');
+
+    await p.vault.remove('notes/other.md');
+    const death = await p.engine.run(await liveSession());
+    expect(death.outcome).toBe('committed');
+    expect(death.version).toBe(8);
+    expect(death.tombstoned).toBe(1);
+
+    const onQ = await q.engine.run(await liveSession());
+    expect(onQ.outcome).toBe('clean');
+    expect(onQ.removed).toBe(1);
+    expect(onQ.version).toBe(8);
+    expect(q.vault.files.has('notes/other.md')).toBe(false);
+    expect(q.state.snapshot['notes/other.md']).toBeUndefined();
+  });
+
+  it('delete vs. edit: the tombstone wins the primary, the unsynced edit survives as a copy', async () => {
+    const p = await engineRig('feed0006');
+    await p.engine.run(await liveSession());
+    const q = await engineRig('feed0007');
+    await q.engine.run(await liveSession()); // both track notes/plan.md
+
+    // Q edits its copy — the edit is unpublished when the deletion lands
+    await q.vault.write('notes/plan.md', 'an edit that never got to publish');
+
+    await p.vault.remove('notes/plan.md');
+    const death = await p.engine.run(await liveSession());
+    expect(death.outcome).toBe('committed');
+    expect(death.version).toBe(9);
+
+    const onQ = await q.engine.run(await liveSession());
+    expect(onQ.outcome).toBe('clean');
+    expect(onQ.conflicts).toHaveLength(1);
+    expect(q.vault.files.has('notes/plan.md')).toBe(false); // the tombstone took the primary
+    expect(q.vault.files.get(onQ.conflicts[0])).toBe('an edit that never got to publish');
+    expect(onQ.conflicts[0]).toMatch(/^notes\/plan \(sync-conflict feed0007 /);
+  });
+
+  it('the reconciliation inventory: a fresh unreferenced revision survives every run (§13.9)', async () => {
+    // plant explicit garbage — an unreferenced rev the server stamps NOW
+    const garbageId = await sha256Hex('notes/planted-garbage.md');
+    const garbageRaw = serializeEnvelope(
+      await encryptBytes(
+        (await deriveKeys(firstSession!.exportKey)).blobKey,
+        new TextEncoder().encode('nobody references me'),
+        fileAad('notes/planted-garbage.md', 1),
+      ),
+    );
+    const garbageRev = await sha256Hex(garbageRaw);
+    await api().putFile(firstSession!.token, garbageId, garbageRev, garbageRaw);
+
+    // a full client run: reclamation sees the fresh orphan and spares it —
+    // the whole window exists so a racing device's commit cannot lose its blob
+    const reader = await engineRig('feed0008');
+    const report = await reader.engine.run(await liveSession());
+    expect(report.errors).toEqual([]);
+    expect(report.reclaimed).toBe(0);
+
+    const inventory = await api().listFiles(firstSession!.token);
+    expect(
+      inventory.rows.some((row) => row.id === garbageId && row.rev === garbageRev),
+    ).toBe(true);
+    // the rows carry the server's own stamping — unix seconds, sane range
+    const garbageRow = inventory.rows.find((row) => row.id === garbageId && row.rev === garbageRev)!;
+    expect(garbageRow.size).toBe(garbageRaw.length);
+    expect(garbageRow.modified).toBeGreaterThan(1_600_000_000);
+
+    // the grace period needs the STORAGE clock — the real binary must make
+    // it observable through the plugin's own transport (the P1 fix)
+    expect(inventory.serverNow).not.toBeNull();
+    expect(Math.abs(inventory.serverNow! - Math.floor(Date.now() / 1000))).toBeLessThan(300);
+    // and it agrees with the row's stamp: both are the storage service's clock
+    expect(inventory.serverNow! - garbageRow.modified).toBeLessThan(300);
   });
 });

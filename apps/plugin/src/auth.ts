@@ -1,7 +1,7 @@
 import { client, ready } from '@serenity-kit/opaque';
 
 import { b64Decode, b64Encode, b64UrlEncode } from './crypto';
-import { ApiClient, ApiFailureError } from './http';
+import { ApiClient, ApiFailureError, normalizeServerUrl } from './http';
 
 // The OPAQUE client (plan §4). Identities are bound into the handshake once
 // — here — and never resolved per call: client = the configured username,
@@ -28,6 +28,13 @@ export interface AuthSession {
    * serenity emits it; stable across registrations, logins, and devices.
    */
   exportKey: string;
+  /**
+   * The issuing server (review P1): the normalized base URL this handshake
+   * talked to — identical to the OPAQUE server identity (SYNC_SERVER_ID).
+   * Credentials are bound to their issuer; a run pins this endpoint and a
+   * settings flip must never resend the token elsewhere.
+   */
+  serverUrl: string;
 }
 
 export type AuthFailure =
@@ -168,7 +175,7 @@ export class OpaqueAuth {
   ) {
     this.identifiers = {
       client: cfg.username,
-      server: cfg.serverUrl.replace(/\/+$/, ''),
+      server: normalizeServerUrl(cfg.serverUrl),
     };
   }
 
@@ -240,7 +247,7 @@ export class OpaqueAuth {
     // wrong identities — and no online guess was even sent.
     if (!finish) throw new AuthError({ kind: 'wrong-credentials' });
     const { token } = await callApi(this.api.loginFinish(handle, toServer(finish.finishLoginRequest)));
-    return { token, exportKey: finish.exportKey };
+    return { token, exportKey: finish.exportKey, serverUrl: this.identifiers.server };
   }
 
   async whoami(token: string): Promise<string> {
