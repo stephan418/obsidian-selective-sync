@@ -1,0 +1,7 @@
+# pnpm ≥11 reads its settings here, not from package.json.
+# The supply-chain gate requires an explicit decision per build script;
+# esbuild's only validates its downloaded platform binary — approved.
+onlyBuiltDependencies:
+  - esbuild
+allowBuilds:
+  esbuild: true

@@ -3,12 +3,50 @@ node = "26"
 pnpm = "11.28"
 
 [tasks.build]
-description = "Compile the plugin to main.js"
-run = "pnpm exec tsc"
+description = "Bundle the plugin to main.js (esbuild)"
+run = "pnpm run build"
 
 [tasks.dev]
-description = "Compile and rebuild on changes"
-run = "pnpm exec tsc --watch"
+description = "Bundle and rebuild on changes"
+run = "pnpm run dev"
+
+[tasks.check]
+description = "Type-check without emitting (tsc)"
+run = "pnpm run check"
+
+[tasks.test]
+description = "Run the unit suite (live-server tests skip with a note)"
+run = "pnpm run test"
+
+[tasks.test-live]
+description = "Build the server, spawn it on a random port with a throwaway data dir, and run the whole suite incl. the live auth tests"
+run = '''
+set -eu
+cd ../server
+cargo build --quiet
+cd ../plugin
+DATA_DIR=$(mktemp -d)
+PORT=$(( 21000 + ($$ % 20000) ))
+BASE="http://127.0.0.1:$PORT"
+SYNC_USERNAME=plugin-live-user \
+SYNC_REGISTRATION_TOKEN=plugin-live-registration-token \
+SYNC_SERVER_ID="$BASE" \
+HOST=127.0.0.1 PORT="$PORT" DATA_DIR="$DATA_DIR" \
+  ../server/target/debug/selective-sync-server &
+SERVER_PID=$!
+trap 'kill "$SERVER_PID" 2>/dev/null || true; rm -rf "$DATA_DIR"' EXIT
+i=0
+until curl -sf -o /dev/null "$BASE/"; do
+  i=$((i + 1))
+  [ "$i" -ge 100 ] && { echo "server did not come up"; exit 1; }
+  sleep 0.2
+done
+SELECTIVE_SYNC_LIVE=1 \
+SELECTIVE_SYNC_LIVE_URL="$BASE" \
+SELECTIVE_SYNC_LIVE_USERNAME=plugin-live-user \
+SELECTIVE_SYNC_LIVE_REGISTRATION_TOKEN=plugin-live-registration-token \
+  pnpm exec vitest run
+'''
 
 [tasks.install]
 description = "Install the plugin into an Obsidian vault"

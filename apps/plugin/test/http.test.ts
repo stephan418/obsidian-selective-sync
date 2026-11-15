@@ -1,0 +1,162 @@
+import { describe, expect, it } from 'vitest';
+
+import { ApiFailureError, ApiClient, headerValue, serverUrlProblem, validateServerUrl } from '../src/http';
+import { StubTransport } from './fixtures';
+
+// The wire rules (plan §3): bearer on data routes, the enrollment-token
+// header on registration, JSON bodies everywhere, `{"error": <code>}`
+// parsing on every non-2xx — codes are matched on, never statuses alone —
+// plus the transport security gate (P1): HTTPS or loopback only, and every
+// 3xx refused before the credentials can follow it.
+
+const BASE = 'https://server.test:8420';
+
+describe('ApiClient transport behavior', () => {
+  it('attaches the bearer token, sends JSON, and parses the whoami response', async () => {
+    const stub = new StubTransport([
+      { status: 200, text: '{"username":"alice"}' },
+    ]);
+    const api = new ApiClient(stub, BASE);
+
+    expect(await api.whoami('tok;en')).toBe('alice');
+
+    const req = stub.last();
+    expect(req.url).toBe(`${BASE}/api/whoami`);
+    expect(req.method).toBe('GET');
+    expect(req.headers.Authorization).toBe('Bearer tok;en');
+    expect(req.headers['Content-Type']).toBe('application/json');
+    expect(req.body).toBeUndefined();
+  });
+
+  it('normalizes a trailing-slash base URL', async () => {
+    const stub = new StubTransport([{ status: 200, text: '{}' }]);
+    const api = new ApiClient(stub, `${BASE}/`);
+    await api.logout('t');
+    expect(stub.last().url).toBe(`${BASE}/api/auth/logout`);
+  });
+
+  it('sends the handshake JSON bodies and the enrollment header on registration', async () => {
+    const stub = new StubTransport([
+      { status: 200, text: '{"response":"r"}' },
+      { status: 204 },
+      { status: 200, text: '{"response":"ke2","handle":"h"}' },
+      { status: 200, text: '{"token":"tk"}' },
+    ]);
+    const api = new ApiClient(stub, BASE);
+
+    await api.registerStart('req', 'bootstrap-secret');
+    await api.registerFinish('upload', 'bootstrap-secret');
+    await api.loginStart('ke1');
+    await api.loginFinish('h', 'ke3');
+
+    expect(JSON.parse(stub.requests[0].body ?? '{}')).toEqual({ request: 'req' });
+    expect(stub.requests[0].headers['X-Registration-Token']).toBe('bootstrap-secret');
+    expect(JSON.parse(stub.requests[1].body ?? '{}')).toEqual({ upload: 'upload' });
+    expect(JSON.parse(stub.requests[2].body ?? '{}')).toEqual({ request: 'ke1' });
+    expect(stub.requests[2].headers['X-Registration-Token']).toBeUndefined();
+    expect(JSON.parse(stub.requests[3].body ?? '{}')).toEqual({ handle: 'h', request: 'ke3' });
+  });
+
+  it('parses {"error": code} on every non-2xx into a typed api failure', async () => {
+    const stub = new StubTransport([
+      { status: 401, text: '{"error":"unauthorized"}' },
+    ]);
+    const api = new ApiClient(stub, BASE);
+
+    const err = await api.whoami('dead').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiFailureError);
+    expect((err as ApiFailureError).failure).toEqual({ kind: 'api', status: 401, code: 'unauthorized', retryAfter: undefined });
+  });
+
+  it('maps Retry-After seconds on a throttle (case-insensitive header lookup)', async () => {
+    const stub = new StubTransport([
+      { status: 429, headers: { 'RETRY-AFTER': '17' }, text: '{"error":"throttled"}' },
+    ]);
+    const api = new ApiClient(stub, BASE);
+
+    const err = await api.loginStart('ke1').catch((e: unknown) => e);
+    expect((err as ApiFailureError).failure).toMatchObject({
+      kind: 'api',
+      status: 429,
+      code: 'throttled',
+      retryAfter: 17,
+    });
+
+    expect(headerValue({ 'RETRY-AFTER': '9' }, 'retry-after')).toBe('9');
+  });
+
+  it('classifies a non-JSON error body as the unknown code', async () => {
+    const stub = new StubTransport([{ status: 502, text: '<html>bad gateway</html>' }]);
+    const api = new ApiClient(stub, BASE);
+
+    const err = await api.whoami('t').catch((e: unknown) => e);
+    expect((err as ApiFailureError).failure).toEqual({
+      kind: 'api',
+      status: 502,
+      code: 'unknown',
+      retryAfter: undefined,
+    });
+  });
+
+  it('classifies a thrown transport error as a network failure', async () => {
+    const stub = new StubTransport([]); // empty queue -> throws
+    const api = new ApiClient(stub, BASE);
+
+    const err = await api.whoami('t').catch((e: unknown) => e);
+    expect((err as ApiFailureError).failure).toMatchObject({ kind: 'network' });
+  });
+});
+
+describe('transport security gate (P1)', () => {
+  it('refuses to send anything toward a non-loopback http URL', async () => {
+    const stub = new StubTransport();
+    const api = new ApiClient(stub, 'http://sync.lan:8420');
+
+    await expect(api.whoami('secret-bearer')).rejects.toMatchObject({
+      failure: { kind: 'transport-refused', code: 'insecure-url' },
+    });
+    expect(stub.requests).toHaveLength(0);
+  });
+
+  it('allows loopback http and any https', async () => {
+    for (const base of ['http://127.0.0.1:8420', 'http://localhost:8420', 'http://[::1]:8420', 'https://sync.lan:8420']) {
+      const stub = new StubTransport([{ status: 200, text: '{"username":"alice"}' }]);
+      const api = new ApiClient(stub, base);
+      expect(await api.whoami('t')).toBe('alice');
+      expect(stub.requests).toHaveLength(1);
+    }
+  });
+
+  it('refuses any 3xx — the credentials never follow a Location', async () => {
+    const stub = new StubTransport([
+      { status: 307, headers: { Location: 'http://attacker.example/catch' }, text: '' },
+    ]);
+    const api = new ApiClient(stub, BASE);
+
+    await expect(api.loginStart('ke1')).rejects.toMatchObject({
+      failure: {
+        kind: 'transport-refused',
+        code: 'redirected',
+        message: expect.stringContaining('never follows redirects'),
+      },
+    });
+  });
+
+  it('validateServerUrl: fail-closed vectors', () => {
+    expect(serverUrlProblem('')).toContain('empty');
+    expect(serverUrlProblem('not a url')).toContain('not a valid URL');
+    expect(serverUrlProblem('ftp://sync.lan')).toContain('https');
+    expect(serverUrlProblem('https://user:pass@sync.lan')).toContain('embedded credentials');
+    expect(serverUrlProblem('http://sync.lan:8420')).toContain('Plain HTTP');
+    // 127-prefixed lookalikes are domains, not loopback
+    expect(serverUrlProblem('http://127.evil.example')).toContain('Plain HTTP');
+    // WHATWG rejects an invalid IPv4 literal outright — refused as not-a-URL
+    expect(serverUrlProblem('http://127.0.0.999')).toContain('not a valid URL');
+
+    expect(serverUrlProblem('http://127.0.0.1:8420')).toBeNull();
+    expect(serverUrlProblem('http://LOCALHOST:8420')).toBeNull();
+    expect(serverUrlProblem('http://[::1]:8420')).toBeNull();
+    expect(serverUrlProblem('https://sync.lan:8420/')).toBeNull();
+    expect(validateServerUrl('  https://sync.lan:8420/  ')).toEqual({ ok: true, url: 'https://sync.lan:8420' });
+  });
+});

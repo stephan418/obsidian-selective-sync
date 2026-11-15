@@ -4,8 +4,21 @@
   "description": "Selective Sync plugin for Obsidian",
   "private": true,
   "main": "main.js",
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "dev": "node esbuild.mjs --watch",
+    "check": "tsc --noEmit",
+    "test": "vitest run",
+    "test-live": "mise run test-live"
+  },
+  "dependencies": {
+    "@serenity-kit/opaque": "1.1.0"
+  },
   "devDependencies": {
+    "@types/node": "26.6.6",
+    "esbuild": "0.28.2",
     "obsidian": "1.14.4",
-    "typescript": "7.0.2"
+    "typescript": "7.0.2",
+    "vitest": "5.1.0"
   }
 }
