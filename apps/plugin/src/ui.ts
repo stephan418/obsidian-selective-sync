@@ -2,13 +2,15 @@ import type { App, Plugin } from 'obsidian';
 import { Modal, Notice, PluginSettingTab, Setting } from 'obsidian';
 
 import type { AuthFailure } from './auth';
+import type { RunReport } from './engine';
 import { serverUrlProblem } from './http';
+import type { SelectionRow } from './selection';
 import type { Settings } from './state';
 
-// The host-bound surface (plan §10's ui.ts), M1 subset: the password and
-// registration modals, the settings-tab shell with the auth actions, and
-// failure→message phrasing. The ribbon/status-bar/debounce work lands with
-// the triggers milestone; polishing the tab itself is explicitly M5's.
+// The host-bound surface (plan §10's ui.ts): the password and registration
+// modals, the settings-tab shell with the auth actions, and failure→
+// message phrasing. M3 adds the sync section (run + selection list); the
+// ribbon/status-bar/debounce work lands with the triggers milestone.
 
 export interface SettingsActions {
   getSettings(): Settings;
@@ -24,11 +26,54 @@ export interface SettingsActions {
    * completes, unlike the modal-open actions).
    */
   logOut(): Promise<void>;
+  /** A session-gated manual run; the engine's report is surfaced as one notice. */
+  syncNow(): Promise<void>;
+  /** The selection list (plan §8): tracked paths with pending intents folded in. */
+  selectionRows(): SelectionRow[];
+  /** Queue a select or deselect (context menu uses the same operation). */
+  toggleSelection(path: string, sync: boolean): Promise<void>;
+  /** Cancel a pending intent before the next run commits it. */
+  removePending(path: string): Promise<void>;
 }
 
 /** One notice at a time, replace-don't-stack (plan §9). */
 function inform(message: string): void {
   new Notice(message, 10_000);
+}
+
+/** The manual run's summary — the same phrasing M5's status bar will reuse. */
+export function syncReportMessage(report: RunReport): string {
+  const parts: string[] = [];
+  switch (report.outcome) {
+    case 'committed':
+      parts.push(`Synced — manifest version ${report.version}.`);
+      break;
+    case 'clean':
+      parts.push(`In sync (version ${report.version}).`);
+      break;
+    case 'suspicion':
+      return `Sync stopped: the served manifest version ${report.version} is below this device's high-water mark — the server may have replayed an old state. Nothing was changed.`;
+    case 'aborted-restarts':
+      return 'Sync aborted: referenced revisions kept vanishing mid-run (re-pulled and retried, still racing). Try again shortly.';
+    case 'aborted-stale':
+      return 'Sync aborted: another device kept winning the commit race — this device retried the merge five times. Try again shortly.';
+    case 'failed':
+      return 'Sync failed.';
+  }
+  const counts: string[] = [];
+  if (report.uploaded > 0) counts.push(`${report.uploaded} uploaded`);
+  if (report.pulled > 0) counts.push(`${report.pulled} pulled`);
+  if (report.tombstoned > 0) counts.push(`${report.tombstoned} deleted`);
+  if (report.deselected > 0) counts.push(`${report.deselected} deselected`);
+  if (report.removed > 0) counts.push(`${report.removed} removed`);
+  if (counts.length > 0) parts.push(counts.join(', ') + '.');
+  if (report.conflicts.length > 0) {
+    parts.push(`${report.conflicts.length} conflict${report.conflicts.length === 1 ? '' : 's'} kept as copies: ${report.conflicts.join(', ')}.`);
+  }
+  for (const error of report.errors) {
+    parts.push(`Skipped: ${error}`);
+  }
+  return parts.join(' ');
 }
 
 export function authErrorMessage(failure: AuthFailure): string {
@@ -270,6 +315,40 @@ export class SelectiveSyncSettingTab extends PluginSettingTab {
       .setName('Registration')
       .setDesc('First device only, while the server holds no credential record.')
       .addButton((btn) => btn.setButtonText('Register on server').onClick(() => this.actions.registerOnServer()));
+
+    new Setting(containerEl)
+      .setName('Sync')
+      .setDesc('Run the sync cycle now: pull, merge, upload, commit. Selection changes ride the next run.')
+      .addButton((btn) => btn.setButtonText('Sync now').setCta().onClick(() => void this.act(this.actions.syncNow)));
+
+    const rows = this.actions.selectionRows();
+    if (rows.length > 0) {
+      new Setting(containerEl).setName('Synced files').setDesc('Deselect severs the relationship — every device keeps its local copy.');
+      for (const row of rows) {
+        const status =
+          row.pending === true
+            ? 'Selecting on the next run'
+            : row.pending === false
+              ? 'Deselecting on the next run'
+              : row.tracked
+                ? 'Syncing'
+                : 'Untracked';
+        const stop = (row.tracked && row.pending !== false) || row.pending === true;
+        const setting = new Setting(containerEl)
+          .setName(row.path)
+          .setDesc(status)
+          .addButton((btn) =>
+            btn.setButtonText(stop ? 'Stop syncing' : 'Sync this file').onClick(() =>
+              void this.act(() => this.actions.toggleSelection(row.path, !stop)),
+            ),
+          );
+        if (row.pending !== null) {
+          setting.addButton((btn) =>
+            btn.setButtonText('Remove pending').onClick(() => void this.act(() => this.actions.removePending(row.path))),
+          );
+        }
+      }
+    }
   }
 
   /** Await an async action, then re-render — actions own their notices. */

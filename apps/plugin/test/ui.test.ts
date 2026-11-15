@@ -25,6 +25,10 @@ function makeActions(overrides: Partial<SettingsActions> = {}): SettingsActions 
     registerOnServer: vi.fn(),
     logIn: vi.fn(),
     logOut: vi.fn().mockResolvedValue(undefined),
+    syncNow: vi.fn().mockResolvedValue(undefined),
+    selectionRows: vi.fn().mockReturnValue([]),
+    toggleSelection: vi.fn().mockResolvedValue(undefined),
+    removePending: vi.fn().mockResolvedValue(undefined),
     ...overrides,
   };
 }
@@ -135,6 +139,65 @@ describe('SelectiveSyncSettingTab', () => {
 
     row('Registration').buttons[0].fire(); // Register on server
     expect(actions.registerOnServer).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('SelectiveSyncSettingTab — the sync section (M3)', () => {
+  it('renders the Sync now button and calls the action', () => {
+    const actions = makeActions();
+    const tab = new SelectiveSyncSettingTab(fakeApp, fakePlugin, actions);
+    tab.display();
+
+    expect(row('Sync').buttons[0].buttonText).toBe('Sync now');
+    row('Sync').buttons[0].fire();
+    expect(actions.syncNow).toHaveBeenCalledTimes(1);
+    return vi.waitFor(() => expect(renders(tab)).toBeGreaterThan(0));
+  });
+
+  it('renders one row per selection with toggles — and honors the pending states', async () => {
+    const actions = makeActions({
+      selectionRows: () => [
+        { path: 'notes/tracked.md', tracked: true, pending: null },
+        { path: 'notes/selecting.md', tracked: false, pending: true },
+        { path: 'notes/stopping.md', tracked: true, pending: false },
+      ],
+    });
+    const tab = new SelectiveSyncSettingTab(fakeApp, fakePlugin, actions);
+    tab.display();
+
+    expect(row('notes/tracked.md').desc).toBe('Syncing');
+    expect(row('notes/selecting.md').desc).toBe('Selecting on the next run');
+    expect(row('notes/stopping.md').desc).toBe('Deselecting on the next run');
+
+    // tracked + no deselect pending → the toggle offers "Stop syncing"
+    expect(row('notes/tracked.md').buttons[0].buttonText).toBe('Stop syncing');
+    row('notes/tracked.md').buttons[0].fire();
+    await vi.waitFor(() => expect(actions.toggleSelection).toHaveBeenCalledWith('notes/tracked.md', false));
+
+    // a queued select that the user regrets has a Remove pending button
+    expect(row('notes/selecting.md').buttons[1].buttonText).toBe('Remove pending');
+    row('notes/selecting.md').buttons[1].fire();
+    await vi.waitFor(() => expect(actions.removePending).toHaveBeenCalledWith('notes/selecting.md'));
+  });
+
+  it('an untracked row offers Sync; a stopping row offers Sync again', async () => {
+    const actions = makeActions({
+      selectionRows: () => [
+        { path: 'a.md', tracked: false, pending: null },
+        { path: 'b.md', tracked: true, pending: false },
+      ],
+    });
+    const tab = new SelectiveSyncSettingTab(fakeApp, fakePlugin, actions);
+    tab.display();
+
+    for (const name of ['a.md', 'b.md']) {
+      expect(row(name).buttons[0].buttonText).toBe('Sync this file');
+      row(name).buttons[0].fire();
+    }
+    await vi.waitFor(() => {
+      expect(actions.toggleSelection).toHaveBeenNthCalledWith(1, 'a.md', true);
+      expect(actions.toggleSelection).toHaveBeenNthCalledWith(2, 'b.md', true);
+    });
   });
 });
 

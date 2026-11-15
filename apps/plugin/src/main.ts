@@ -1,16 +1,20 @@
-import { Notice, Plugin, requestUrl } from 'obsidian';
-import type { App, PluginManifest } from 'obsidian';
+import { Menu, Notice, Plugin, TFile, requestUrl } from 'obsidian';
+import type { App, PluginManifest, TAbstractFile, Vault } from 'obsidian';
 
 import { AuthError, AuthSession, OpaqueAuth } from './auth';
 import { deriveKeys, DerivedEncryptionKeys } from './crypto';
+import { SyncEngine, SyncApi } from './engine';
 import { ApiClient, Transport, TransportRequest, TransportResponse } from './http';
+import { SelectionOps, SelectionRow } from './selection';
 import { Persistence, PluginData, PluginState, Settings } from './state';
-import { PasswordModal, RegisterModal, SelectiveSyncSettingTab, SettingsActions, authErrorMessage } from './ui';
+import { VaultStore } from './vault';
+import { PasswordModal, RegisterModal, SelectiveSyncSettingTab, SettingsActions, authErrorMessage, syncReportMessage } from './ui';
 
 // The plugin entry (plan §10): owns the host seam — `requestUrl` as the
-// Transport, loadData/saveData as the Persistence — and implements the
-// settings-tab actions. M1: auth lifecycle only. The sync engine, triggers,
-// ribbon, and status bar arrive with the engine and UX milestones.
+// Transport, Obsidian's Vault as the VaultStore, loadData/saveData as the
+// Persistence — and implements the settings-tab actions. M3 adds the sync
+// engine wiring, the file-menu selection, and the manual run; the auto
+// triggers (debounce, startup, ribbon, status bar) land with M5.
 
 /** Obsidian's `requestUrl`: CORS-free, but the host's response shape. */
 class RequestUrlTransport implements Transport {
@@ -28,6 +32,32 @@ class RequestUrlTransport implements Transport {
       headers[key.toLowerCase()] = value;
     }
     return { status: res.status, headers, text: res.text };
+  }
+}
+
+/** The Obsidian Vault behind the engine's VaultStore seam (create/modify/trash keep the vault index coherent). */
+class ObsidianVault implements VaultStore {
+  constructor(private readonly vault: Vault) {}
+
+  async read(path: string): Promise<string | null> {
+    const file = this.vault.getAbstractFileByPath(path);
+    return file instanceof TFile ? await this.vault.read(file) : null;
+  }
+
+  async write(path: string, contents: string): Promise<void> {
+    const existing = this.vault.getAbstractFileByPath(path);
+    if (existing instanceof TFile) {
+      await this.vault.modify(existing, contents);
+      return;
+    }
+    await this.vault.create(path, contents);
+  }
+
+  async remove(path: string): Promise<void> {
+    const file = this.vault.getAbstractFileByPath(path);
+    if (file instanceof TFile) {
+      await this.vault.trash(file, false); // the vault's own trash, recoverable
+    }
   }
 }
 
@@ -56,7 +86,14 @@ export default class SelectiveSyncPlugin extends Plugin {
 
   async onload(): Promise<void> {
     this.store = await PluginState.load(this.persistence);
+    this.selections = new SelectionOps(this.store);
+    this.engine = new SyncEngine(this.engineApi, new ObsidianVault(this.app.vault), this.store, this.deviceIdOf());
     this.addSettingTab(new SelectiveSyncSettingTab(this.app, this, this.actions()));
+    this.registerEvent(
+      this.app.workspace.on('file-menu', (menu: Menu, file: TAbstractFile) => {
+        this.addSelectionMenuItem(menu, file.path);
+      }),
+    );
     const remembered = this.store.session;
     if (remembered) {
       // Key material is re-derived at the next login (M2 wire); the token alone
@@ -64,6 +101,61 @@ export default class SelectiveSyncPlugin extends Plugin {
       this.session = { token: remembered.token, exportKey: '' };
       this.keys = this.store.keys ?? null;
     }
+  }
+
+  // --- the sync wiring (M3) ------------------------------------------------------
+
+  private selections!: SelectionOps;
+  private engine!: SyncEngine;
+
+  /** The engine reads settings at call time; URL changes apply to the next run. */
+  private readonly engineApi: SyncApi = {
+    getManifest: (token) => this.currentApi().getManifest(token),
+    putManifest: (token, base, envelope) => this.currentApi().putManifest(token, base, envelope),
+    getFile: (token, id, rev) => this.currentApi().getFile(token, id, rev),
+    putFile: (token, id, rev, raw) => this.currentApi().putFile(token, id, rev, raw),
+    deleteFile: (token, id, rev) => this.currentApi().deleteFile(token, id, rev),
+  };
+
+  private currentApi(): ApiClient {
+    const { serverUrl } = this.store.settings;
+    return new ApiClient(this.transport, serverUrl);
+  }
+
+  private deviceIdOf(): string {
+    return this.store.deviceId;
+  }
+
+  /** The §8 context-menu item: the path's tracking state decides the phrasing. */
+  private addSelectionMenuItem(menu: Menu, path: string): void {
+    const tracked = this.store.snapshot[path] !== undefined || this.store.pendingSelections[path] === true;
+    menu.addItem((item) =>
+      item
+        .setTitle(tracked ? 'Selective Sync: stop syncing this file' : 'Selective Sync: sync this file')
+        .onClick(() => {
+          void this.selections
+            .toggle(path, !tracked)
+            .then(() => {
+              new Notice(
+                tracked ? `“${path}” will stop syncing on the next run.` : `“${path}” will sync on the next run.`,
+                5_000,
+              );
+            })
+            .catch((e: unknown) => {
+              new Notice(`Could not ${tracked ? 'stop syncing' : 'sync'} “${path}”: ${e instanceof Error ? e.message : String(e)}`, 10_000);
+            });
+        }),
+    );
+  }
+
+  /** A session-gated manual run (the ribbon/command of M5 call the same thing). */
+  private async syncNow(): Promise<void> {
+    if (this.session === null || this.keys === null) {
+      new Notice('Not logged in — nothing to sync.', 5_000);
+      return;
+    }
+    const report = await this.engine.run({ token: this.session.token, keys: this.keys });
+    new Notice(syncReportMessage(report), 10_000);
   }
 
   // --- the persistence seam --------------------------------------------------
@@ -86,6 +178,10 @@ export default class SelectiveSyncPlugin extends Plugin {
       registerOnServer: (): void => this.promptRegister(),
       logIn: (): void => this.promptLogin(),
       logOut: (): Promise<void> => this.logout(),
+      syncNow: (): Promise<void> => this.syncNow(),
+      selectionRows: (): SelectionRow[] => this.selections.rows(),
+      toggleSelection: (path: string, sync: boolean): Promise<void> => this.selections.toggle(path, sync),
+      removePending: (path: string): Promise<void> => this.selections.removePending(path),
     };
   }
 

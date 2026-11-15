@@ -4,7 +4,8 @@ import type { App, PluginManifest } from 'obsidian';
 import SelectiveSyncPlugin from '../src/main';
 import type { AuthSession } from '../src/auth';
 import { b64UrlEncode } from '../src/crypto';
-import { Notice } from './mock-obsidian';
+import type { PluginState } from '../src/state';
+import { Notice, Workspace } from './mock-obsidian';
 import { StubTransport } from './fixtures';
 
 // The sign-in lifecycle races (review P1): login persisted the token and
@@ -19,20 +20,20 @@ const BASE = 'http://127.0.0.1:8420'; // loopback http — through the P1 transp
 function makePlugin(responses: Array<Partial<import('../src/http').TransportResponse>> = []): {
   plugin: SelectiveSyncPlugin;
   stub: StubTransport;
+  workspace: Workspace;
 } {
   const stub = new StubTransport(responses);
-  const plugin = new SelectiveSyncPlugin(
-    null as unknown as App,
-    {} as unknown as PluginManifest,
-    stub,
-  );
-  return { plugin, stub };
+  const workspace = new Workspace();
+  const app = { vault: null, workspace } as unknown as App;
+  const plugin = new SelectiveSyncPlugin(app, {} as unknown as PluginManifest, stub);
+  return { plugin, stub, workspace };
 }
 
 /** The private seams the tests drive — the host's own call paths. */
 type Seams = {
   performHandshake(run: () => Promise<AuthSession>): Promise<void>;
   logout(): Promise<void>;
+  syncNow(): Promise<void>;
   session: AuthSession | null;
   keys: DerivedLike | null;
   store: import('../src/state').PluginState;
@@ -152,5 +153,54 @@ describe('sign-in lifecycle (main.ts, review P1)', () => {
     expect(stub.requests.map((r) => r.headers.Authorization)).toEqual(['Bearer token-b']);
     expect(Notice.messages).toContain('Logged out.');
     expect(Notice.messages).not.toContain('Logged in.');
+  });
+});
+
+describe('the wiring (M3): file-menu selection and the sync gate', () => {
+  beforeEach(() => {
+    Notice.reset();
+  });
+
+  it('the file-menu item schedules selection through SelectionOps', async () => {
+    const { plugin, workspace } = makePlugin();
+    await plugin.onload();
+
+    // untracked → the menu offers sync; firing schedules the intent
+    const untrackedMenu = workspace.fireFileMenu('notes/a.md');
+    expect(untrackedMenu.items[0].title).toBe('Selective Sync: sync this file');
+    untrackedMenu.items[0].fire();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const store = seams(plugin).store;
+    expect(store.pendingSelections['notes/a.md']).toBe(true);
+
+    // a tracked path (snapshot) → the menu offers stop
+    await store.update((d) => {
+      d.snapshot['notes/tracked.md'] = { id: 'a'.repeat(64), hash: 'b'.repeat(64), version: 1, rev: 'c'.repeat(64) };
+    });
+    const trackedMenu = workspace.fireFileMenu('notes/tracked.md');
+    expect(trackedMenu.items[0].title).toBe('Selective Sync: stop syncing this file');
+    trackedMenu.items[0].fire();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(store.pendingSelections['notes/tracked.md']).toBe(false);
+  });
+
+  it('syncNow without a session is a notice, and the engine is never touched', async () => {
+    const { plugin } = makePlugin();
+    await plugin.onload();
+
+    await seams(plugin).syncNow();
+
+    expect(Notice.messages).toContain('Not logged in — nothing to sync.');
+  });
+
+  it('an invalid path from the menu surfaces as a notice, not a crash', async () => {
+    const { plugin, workspace } = makePlugin();
+    await plugin.onload();
+
+    const menu = workspace.fireFileMenu('../escape.md');
+    menu.items[0].fire();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(Notice.messages.join(' ')).toContain('cannot be a synced vault path');
   });
 });

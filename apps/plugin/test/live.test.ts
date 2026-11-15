@@ -11,7 +11,9 @@ import {
   serializeEnvelope,
   sha256Hex,
 } from '../src/crypto';
-import { ApiClient } from '../src/http';
+import { ApiClient, ApiFailureError, WireEnvelope } from '../src/http';
+import { SyncEngine, SyncApi, EngineSession } from '../src/engine';
+import { PluginState } from '../src/state';
 import {
   DecryptedManifest,
   decryptManifest,
@@ -19,7 +21,7 @@ import {
   newManifest,
   stagePushedFile,
 } from '../src/manifest';
-import { FetchTransport } from './fixtures';
+import { FetchTransport, MemoryPersistence, MemoryVault } from './fixtures';
 import { LiveConfig, liveConfig } from './live';
 
 // The live suite (plan §11): the plugin's own modules against a real server
@@ -134,8 +136,27 @@ live('live suite vs the real server binary', () => {
     // version-bound AAD: a replay under any other version fails decryption
     await expect(decryptManifest(served.envelope!, keys.manifestKey, 2)).rejects.toBeInstanceOf(CryptoError);
 
-    // second commit at base 1 → version 2
-    const second = stagePushedFile(first, { path: 'notes/other.md', id: await sha256Hex('notes/other.md'), rev: await sha256Hex('other-rev-marker'), hash: await sha256Hex('other-hash-marker'), bytes: 7 }, 2, DEVICE_ID, NOW_SEC + 5);
+    // second commit at base 1 → version 2, staging a REAL uploaded revision
+    // (the M3 engine legs bootstrap-pull everything committed here — a
+    // marker rev that was never uploaded would 404 the first run)
+    const otherPath = 'notes/other.md';
+    const otherPlaintext = 'other file body v2';
+    const otherEnvelope = await encryptBytes(
+      keys.blobKey,
+      new TextEncoder().encode(otherPlaintext),
+      fileAad(otherPath, 2),
+    );
+    const otherRaw = serializeEnvelope(otherEnvelope);
+    const otherRev = await sha256Hex(otherRaw);
+    const otherId = await sha256Hex(otherPath);
+    await client.putFile(firstSession!.token, otherId, otherRev, otherRaw);
+    const second = stagePushedFile(
+      first,
+      { path: otherPath, id: otherId, rev: otherRev, hash: await sha256Hex(otherPlaintext), bytes: otherPlaintext.length },
+      2,
+      DEVICE_ID,
+      NOW_SEC + 5,
+    );
     await expect(
       client.putManifest(firstSession!.token, 1, await encryptManifest(second, keys.manifestKey, 2)),
     ).resolves.toEqual({ version: 2 });
@@ -199,5 +220,158 @@ live('live suite vs the real server binary', () => {
     }
     expect(throttled).not.toBeNull();
     expect((throttled!.failure as { retryAfter: number }).retryAfter).toBeGreaterThanOrEqual(1);
+  });
+
+  // ---- M3: the sync engine legs ------------------------------------------------------------
+
+  /**
+   * A real engine against the live binary: the plugin's own ApiClient as
+   * the SyncApi (optionally wrapped for race injection), a fresh state and
+   * vault per "device". Legs run in file order and share the one credential
+   * seat (token reuse — data routes don't charge the GCRA budget).
+   */
+  async function engineRig(
+    deviceId: string,
+    overrideApi?: () => SyncApi,
+  ): Promise<{
+    engine: SyncEngine;
+    state: PluginState;
+    vault: MemoryVault;
+  }> {
+    const state = await PluginState.load(new MemoryPersistence());
+    const vault = new MemoryVault();
+    const engine = new SyncEngine(overrideApi ? overrideApi() : api(), vault, state, deviceId);
+    return { engine, state, vault };
+  }
+
+  async function liveSession(): Promise<EngineSession> {
+    return { token: firstSession!.token, keys: await deriveKeys(firstSession!.exportKey) };
+  }
+
+  it('bootstrap: an empty device adopts the committed truth wholesale (the M2 state)', async () => {
+    const rig = await engineRig('beef0001');
+
+    const report = await rig.engine.run(await liveSession());
+
+    expect(report.outcome).toBe('clean');
+    expect(report.pulled).toBe(2);
+    expect(rig.vault.files.get('notes/plan.md')).toBe('# The vault\n\nselective sync round-trips');
+    expect(rig.vault.files.get('notes/other.md')).toBe('other file body v2');
+    expect(rig.state.highWaterVersion).toBe(2);
+    expect(Object.keys(rig.state.snapshot).sort()).toEqual(['notes/other.md', 'notes/plan.md']);
+  });
+
+  it('select → upload → commit: a new file lands through the wire, snapshot settled', async () => {
+    const rig = await engineRig('beef0001');
+    await rig.vault.write('notes/m3.md', 'm3 body');
+    await rig.state.update((d) => {
+      d.pendingSelections['notes/m3.md'] = true;
+    });
+
+    const report = await rig.engine.run(await liveSession());
+
+    expect(report.outcome).toBe('committed');
+    expect(report.version).toBe(3);
+    expect(report.uploaded).toBe(1);
+    expect(report.errors).toEqual([]);
+    expect(rig.state.pendingSelections['notes/m3.md']).toBeUndefined();
+    // the blob exists server-side under the snapshot's rev (through the hex gate)
+    const settled = rig.state.snapshot['notes/m3.md'];
+    expect(await api().getFile(firstSession!.token, settled.id, settled.rev)).toBeDefined();
+  });
+
+  it('edit → re-upload → the superseded revision is deleted server-side', async () => {
+    const rig = await engineRig('beef0001');
+    await rig.vault.write('notes/m3.md', 'm3 body'); // regenerate baseline parity
+    await rig.engine.run(await liveSession()); // adopt (bootstrap + nothing new)
+    const superseded = rig.state.snapshot['notes/m3.md'];
+
+    await rig.vault.write('notes/m3.md', 'm3 body, edited');
+    const report = await rig.engine.run(await liveSession());
+
+    expect(report.outcome).toBe('committed');
+    expect(report.version).toBe(4);
+    // the old revision is gone from the server — the deletion duty ran
+    await expect(
+      api().getFile(firstSession!.token, superseded.id, superseded.rev),
+    ).rejects.toMatchObject({ failure: { status: 404 } });
+    // the new revision decrypts under the committed version's AAD
+    const settled = rig.state.snapshot['notes/m3.md'];
+    const raw = await api().getFile(firstSession!.token, settled.id, settled.rev);
+    const back = await decryptBytes((await deriveKeys(firstSession!.exportKey)).blobKey, parseEnvelope(raw), fileAad('notes/m3.md', 4));
+    expect(new TextDecoder().decode(back)).toBe('m3 body, edited');
+  });
+
+  it('a forced same-base double-commit: one winner, the loser re-merges, both converge', async () => {
+    // Force the race deterministically: neither device may commit before
+    // both have pulled the same base version — the second commit hits the
+    // real 409 path and re-merges on the winner's manifest.
+    let resolveBothPulled!: () => void;
+    const bothPulled = new Promise<void>((resolve) => {
+      resolveBothPulled = resolve;
+    });
+    let totalPulls = 0; // shared across both wrapped apis — what makes the base provably common
+    let staleBaseHits = 0;
+    const racingApi = (): SyncApi => {
+      const inner = api();
+      const wrapped: SyncApi = {
+        getManifest: async (token: string) => {
+          const out = await inner.getManifest(token);
+          totalPulls += 1;
+          if (totalPulls >= 2) {
+            resolveBothPulled(); // both devices hold the same base now
+          }
+          return out;
+        },
+        putManifest: async (token: string, baseVersion: number, envelope: WireEnvelope) => {
+          await bothPulled; // the base is now provably shared by both devices
+          try {
+            return await inner.putManifest(token, baseVersion, envelope);
+          } catch (e) {
+            if (e instanceof ApiFailureError && e.failure.kind === 'api' && e.failure.status === 409) {
+              staleBaseHits += 1;
+            }
+            throw e;
+          }
+        },
+        getFile: (token: string, id: string, rev: string) => inner.getFile(token, id, rev),
+        putFile: (token: string, id: string, rev: string, raw: string) => inner.putFile(token, id, rev, raw),
+        deleteFile: (token: string, id: string, rev: string) => inner.deleteFile(token, id, rev),
+      };
+      return wrapped;
+    };
+
+    const a = await engineRig('beef0001', racingApi);
+    const b = await engineRig('cafe0002', racingApi);
+    await a.vault.write('race/a.md', 'from-a');
+    await b.vault.write('race/b.md', 'from-b');
+    await a.state.update((d) => {
+      d.pendingSelections['race/a.md'] = true;
+    });
+    await b.state.update((d) => {
+      d.pendingSelections['race/b.md'] = true;
+    });
+
+    const [reportA, reportB] = await Promise.all([
+      a.engine.run(await liveSession()),
+      b.engine.run(await liveSession()),
+    ]);
+
+    // the true flight through the 409: one commit won, the loser re-merged
+    expect(staleBaseHits).toBeGreaterThanOrEqual(1);
+    expect(reportA.outcome).toBe('committed');
+    expect(reportB.outcome).toBe('committed');
+
+    // a fresh reader sees the converged truth: both race files, byte-exact
+    const reader = await engineRig('feed0003');
+    const settled = await reader.engine.run(await liveSession());
+    expect(settled.outcome).toBe('clean');
+    expect(reader.vault.files.get('race/a.md')).toBe('from-a');
+    expect(reader.vault.files.get('race/b.md')).toBe('from-b');
+    expect(reader.vault.files.get('notes/m3.md')).toBe('m3 body, edited');
+
+    // the base advanced by exactly two commits: the winner's, the loser's re-merge
+    const served = await api().getManifest(firstSession!.token);
+    expect(served.version).toBe(6);
   });
 });

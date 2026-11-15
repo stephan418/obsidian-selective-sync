@@ -172,6 +172,8 @@ export class PluginSettingTab {
 export class Plugin {
   readonly app: unknown;
   readonly manifest: Record<string, unknown>;
+  /** Event refs handed to registerEvent — inspectable for the wiring tests. */
+  readonly events: unknown[] = [];
 
   private saved: unknown | null = null;
 
@@ -190,7 +192,72 @@ export class Plugin {
 
   addSettingTab(): void {}
 
+  registerEvent(ref: unknown): void {
+    this.events.push(ref);
+  }
+
   async onload(): Promise<void> {}
+}
+
+// --- the file-menu surface (M3's selection wiring) --------------------------------
+
+/** A recorded menu item — .fire() is the host's click. */
+export class MenuItem {
+  title = '';
+  click: (() => void) | null = null;
+
+  setTitle(title: string): this {
+    this.title = title;
+    return this;
+  }
+
+  setIcon(): this {
+    return this;
+  }
+
+  onClick(cb: () => void): this {
+    this.click = cb;
+    return this;
+  }
+
+  fire(): void {
+    this.click?.();
+  }
+}
+
+export class Menu {
+  readonly items: MenuItem[] = [];
+
+  addItem(build: (item: MenuItem) => unknown): this {
+    const item = new MenuItem();
+    build(item);
+    this.items.push(item);
+    return this;
+  }
+}
+
+/** The workspace seam: tests fire the recorded `file-menu` listener. */
+export class Workspace {
+  readonly listeners: Record<string, Array<(menu: Menu, file: { path: string }) => void>> = {};
+
+  on(name: string, cb: (menu: Menu, file: { path: string }) => void): unknown {
+    (this.listeners[name] ??= []).push(cb);
+    return { name, cb };
+  }
+
+  /** Test helper: present a file to every recorded file-menu listener. */
+  fireFileMenu(path: string): Menu {
+    const menu = new Menu();
+    for (const cb of this.listeners['file-menu'] ?? []) {
+      cb(menu, { path });
+    }
+    return menu;
+  }
+}
+
+/** Confusing-name discipline: the runtime instanceof target of the vault adapter. */
+export class TFile {
+  constructor(public readonly path = '') {}
 }
 
 export function requestUrl(): never {

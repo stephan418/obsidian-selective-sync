@@ -81,6 +81,46 @@ export class PluginState {
     return this.data.keys ? { ...this.data.keys } : null;
   }
 
+  /** The last-synced settlement: what this device last settled on, per path (plan §6). */
+  get snapshot(): Record<string, SnapshotEntry> {
+    const out: Record<string, SnapshotEntry> = {};
+    for (const [path, entry] of Object.entries(this.data.snapshot)) {
+      out[path] = { ...entry };
+    }
+    return out;
+  }
+
+  /** The selection staging the next run consumes (plan §8). */
+  get pendingSelections(): Record<string, boolean> {
+    return { ...this.data.pendingSelections };
+  }
+
+  get highWaterVersion(): number {
+    return this.data.highWaterVersion;
+  }
+
+  /**
+   * The engine's post-run settlement — ONE write (the §13.15 discipline):
+   * the merged snapshot, the high-water mark, and every pending selection
+   * this run consumed move together, or not at all.
+   */
+  async settle(
+    snapshot: Record<string, SnapshotEntry>,
+    highWaterVersion: number,
+    consumedPending: string[],
+  ): Promise<void> {
+    await this.update((d) => {
+      d.snapshot = {};
+      for (const [path, entry] of Object.entries(snapshot)) {
+        d.snapshot[path] = { ...entry };
+      }
+      d.highWaterVersion = highWaterVersion;
+      for (const path of consumedPending) {
+        delete d.pendingSelections[path];
+      }
+    });
+  }
+
   async setSettings(patch: Partial<Settings>): Promise<void> {
     await this.update((d) => {
       for (const key of Object.keys(patch) as Array<keyof Settings>) {
@@ -188,7 +228,9 @@ function normalizeSnapshot(value: unknown): Record<string, SnapshotEntry> {
 function normalizePendingSelections(value: unknown): Record<string, boolean> {
   const out: Record<string, boolean> = {};
   for (const [path, raw] of Object.entries(asRecord(value))) {
-    if (raw === true) out[path] = true;
+    // both intents are live decisions: true selects, false deselects — a
+    // queued deselect must survive a reload, not silently vanish.
+    if (raw === true || raw === false) out[path] = raw;
   }
   return out;
 }
