@@ -163,6 +163,36 @@ export class PluginSettingTab {
   }
 }
 
+/**
+ * The Plugin base the entrypoint extends: an in-memory data.json stand-in
+ * behind loadData/saveData (structuredClone, like MemoryPersistence) and a
+ * noop addSettingTab. Subclasses override onload/onunload; tests can await
+ * `plugin.onload()` like the host does.
+ */
+export class Plugin {
+  readonly app: unknown;
+  readonly manifest: Record<string, unknown>;
+
+  private saved: unknown | null = null;
+
+  constructor(app: unknown, manifest: Record<string, unknown> | null) {
+    this.app = app;
+    this.manifest = manifest ?? {};
+  }
+
+  async loadData(): Promise<unknown | null> {
+    return this.saved === null ? null : structuredClone(this.saved);
+  }
+
+  async saveData(data: unknown): Promise<void> {
+    this.saved = structuredClone(data);
+  }
+
+  addSettingTab(): void {}
+
+  async onload(): Promise<void> {}
+}
+
 export function requestUrl(): never {
   throw new Error('requestUrl is host-only: tests inject their own Transport');
 }

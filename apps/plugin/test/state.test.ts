@@ -35,14 +35,14 @@ describe('PluginState', () => {
     expect(second.deviceId).toBe(first.deviceId);
   });
 
-  it('respects stored settings and kept booleans', async () => {
+  it('respects stored settings, and discards credentials found with remember key off (P1)', async () => {
     const persistence = new MemoryPersistence();
     persistence.data = {
       schema: 1,
       settings: { serverUrl: 'https://sync.lan:8420', username: 'alice', autoSync: false, rememberKey: false },
       deviceId: '1a2b3c4d',
       session: { token: 'tok' },
-      keys: null,
+      keys: { blobKey: 'blob', manifestKey: 'manifest' },
       highWaterVersion: 7,
       snapshot: {},
       pendingSelections: {},
@@ -53,11 +53,17 @@ describe('PluginState', () => {
     expect(state.settings.autoSync).toBe(false);
     expect(state.settings.rememberKey).toBe(false);
     expect(state.deviceId).toBe('1a2b3c4d');
-    expect(state.session).toEqual({ token: 'tok' });
+    // nothing credentialed is restored while remember key is off…
+    expect(state.session).toBeNull();
+    expect(state.keys).toBeNull();
+    // …and load's normalized save rewrites the stale disk copy away
+    const wiped = persistence.data as { session: unknown; keys: unknown; highWaterVersion: number };
+    expect(wiped.session).toBeNull();
+    expect(wiped.keys).toBeNull();
     // unknown-normalized fields: snapshot/highWater survive round-trips
+    expect(wiped.highWaterVersion).toBe(7);
     await state.setSettings({ username: 'alice2' });
-    const stored = persistence.data as { highWaterVersion: number; settings: { username: string } };
-    expect(stored.highWaterVersion).toBe(7);
+    const stored = persistence.data as { settings: { username: string } };
     expect(stored.settings.username).toBe('alice2');
   });
 
@@ -81,23 +87,65 @@ describe('PluginState', () => {
     expect((persistence.data as { pendingSelections: Record<string, unknown> }).pendingSelections).toEqual({ 'a.md': true });
   });
 
-  it('stores the session token only under the remember policy', async () => {
+  it('stores the token+keys pair under the remember policy — ONE write, both halves (P1)', async () => {
+    const persistence = new MemoryPersistence();
+    const state = await PluginState.load(persistence);
+    const KEYS = { blobKey: 'blob-1', manifestKey: 'manifest-1' };
+
+    await state.storeCredentials('token-1', KEYS);
+    expect(state.session).toEqual({ token: 'token-1' });
+    expect(state.keys).toEqual(KEYS);
+    expect(persistence.data).toMatchObject({ session: { token: 'token-1' }, keys: KEYS });
+
+    // the pair persists atomically: one write moves both halves
+    const before = persistence.saveCount;
+    await state.storeCredentials('token-2', KEYS);
+    expect(persistence.saveCount).toBe(before + 1);
+    expect(persistence.data).toMatchObject({ session: { token: 'token-2' }, keys: KEYS });
+
+    // remember off: the pair lives in process memory only (held by the
+    // plugin, never here) — nothing at rest, same as before the split-flew
+    await state.setSettings({ rememberKey: false });
+    await state.storeCredentials('token-3', KEYS);
+    expect(state.session).toBeNull();
+    expect(state.keys).toBeNull();
+  });
+
+  it('logout wipes the token + keys together; a none-write keeps the rest', async () => {
     const persistence = new MemoryPersistence();
     const state = await PluginState.load(persistence);
 
-    await state.storeSession('token-alpha');
-    expect(state.session).toEqual({ token: 'token-alpha' });
-    expect((persistence.data as { session: unknown }).session).toEqual({ token: 'token-alpha' });
-
-    await state.setSettings({ rememberKey: false });
-    await state.storeSession('token-beta');
-    expect(state.session).toBeNull(); // process memory only — nothing at rest
-
-    await state.setSettings({ rememberKey: true });
-    await state.storeSession('token-gamma');
+    await state.storeCredentials('token-1', { blobKey: 'blob-1', manifestKey: 'manifest-1' });
     await state.clearSession();
     expect(state.session).toBeNull();
-    expect((persistence.data as { session: unknown }).session).toBeNull();
+    expect(state.keys).toBeNull();
+    const stored = persistence.data as { session: unknown; keys: unknown };
+    expect(stored.session).toBeNull();
+    expect(stored.keys).toBeNull();
+  });
+
+  it('wipes at-rest credentials the moment "remember key" turns off (P1)', async () => {
+    const persistence = new MemoryPersistence();
+    const state = await PluginState.load(persistence);
+
+    await state.storeCredentials('token-x', { blobKey: 'blob-x', manifestKey: 'manifest-x' });
+    expect((persistence.data as { session: unknown }).session).toEqual({ token: 'token-x' });
+
+    await state.setSettings({ rememberKey: false });
+    expect(state.session).toBeNull();
+    expect(state.keys).toBeNull();
+    const stored = persistence.data as { session: unknown; keys: unknown; settings: { rememberKey: boolean } };
+    expect(stored.session).toBeNull(); // not just shadowed in memory — gone from disk
+    expect(stored.keys).toBeNull();
+    expect(stored.settings.rememberKey).toBe(false);
+
+    // flipping it back on resurrects nothing; only a fresh login stores again
+    await state.setSettings({ rememberKey: true });
+    const revived = persistence.data as { session: unknown; keys: unknown };
+    expect(revived.session).toBeNull();
+    expect(revived.keys).toBeNull();
+    await state.storeCredentials('token-y', { blobKey: 'blob-y', manifestKey: 'manifest-y' });
+    expect((persistence.data as { session: unknown }).session).toEqual({ token: 'token-y' });
   });
 
   it('update() writes through on every mutation', async () => {

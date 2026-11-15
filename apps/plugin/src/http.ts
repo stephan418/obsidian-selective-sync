@@ -7,6 +7,8 @@
 // registration routes, and every non-2xx parsed as `{"error": <code>}` —
 // callers match on codes, never on HTTP statuses.
 
+import { isHex64 } from './validate';
+
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE';
 
 export interface TransportRequest {
@@ -29,12 +31,15 @@ export interface Transport {
 export type Failure =
   | { kind: 'api'; status: number; code: string; retryAfter?: number }
   | { kind: 'network'; message: string }
+  | { kind: 'bad-address'; message: string }
   | { kind: 'transport-refused'; code: 'insecure-url' | 'redirected'; message: string };
 
 function describeFailure(failure: Failure): string {
   switch (failure.kind) {
     case 'network':
       return `network error: ${failure.message}`;
+    case 'bad-address':
+      return `invalid file address: ${failure.message}`;
     case 'transport-refused':
       return `refused: ${failure.message}`;
     case 'api':
@@ -132,6 +137,33 @@ interface CallOptions {
   bearer?: string;
   extraHeaders?: Record<string, string>;
   body?: unknown;
+  /** Pre-encoded request body (blob envelopes are uploaded byte-exact; `rev` = sha256 of exactly these bytes). */
+  rawBody?: string;
+}
+
+/** The envelope wire shape everywhere (plan §3): `{"iv": <b64>, "ct": <b64>}`. */
+export interface WireEnvelope {
+  iv: string;
+  ct: string;
+}
+
+function asWireEnvelope(value: unknown): WireEnvelope {
+  if (value === null || typeof value !== 'object') {
+    throw malformedEnvelope();
+  }
+  const rec = value as Record<string, unknown>;
+  if (typeof rec.iv !== 'string' || typeof rec.ct !== 'string') {
+    throw malformedEnvelope();
+  }
+  return { iv: rec.iv, ct: rec.ct };
+}
+
+function malformedEnvelope(): ApiFailureError {
+  return new ApiFailureError({
+    kind: 'api',
+    status: 200,
+    code: 'malformed-envelope',
+  });
 }
 
 export class ApiClient {
@@ -181,6 +213,64 @@ export class ApiClient {
     await this.callText('POST', '/api/auth/logout', { bearer: token });
   }
 
+  // --- data routes (M2: manifest + file revision round-trips) ------------------------
+
+  /** Fetch manifest version + envelope; `null` envelope before the first commit (bootstrap at base 0). */
+  async getManifest(token: string): Promise<{ version: number; envelope: WireEnvelope | null }> {
+    const body = await this.callJson<{ version?: unknown; envelope?: unknown }>('GET', '/api/manifest', {
+      bearer: token,
+    });
+    const version = typeof body.version === 'number' && Number.isFinite(body.version) ? body.version : 0;
+    const envelope =
+      body.envelope === null || body.envelope === undefined
+        ? null
+        : asWireEnvelope(body.envelope);
+    return { version, envelope };
+  }
+
+  /** Commit the merged manifest: succeeds only if `base_version` matches; a raced commit answers `stale-base`. */
+  async putManifest(token: string, baseVersion: number, envelope: WireEnvelope): Promise<{ version: number }> {
+    return this.callJson('PUT', '/api/manifest', {
+      bearer: token,
+      body: { base_version: baseVersion, envelope: { iv: envelope.iv, ct: envelope.ct } },
+    });
+  }
+
+  /** Download one revision — the exact stored bytes (the download's sha256 IS the rev; verify at the call site). */
+  async getFile(token: string, id: string, rev: string): Promise<string> {
+    this.requireFileAddress(id, rev);
+    const res = await this.callText('GET', `/api/files/${id}/${rev}`, { bearer: token });
+    return res.text;
+  }
+
+  /** Upload one immutable revision — `rev` must be the sha256 of `rawBody`; identical re-PUTs are free. */
+  async putFile(token: string, id: string, rev: string, rawBody: string): Promise<void> {
+    this.requireFileAddress(id, rev);
+    await this.callText('PUT', `/api/files/${id}/${rev}`, { bearer: token, rawBody });
+  }
+
+  /** Delete one explicit revision — the post-commit cleanup call (engine duty, M3+). */
+  async deleteFile(token: string, id: string, rev: string): Promise<void> {
+    this.requireFileAddress(id, rev);
+    await this.callText('DELETE', `/api/files/${id}/${rev}`, { bearer: token });
+  }
+
+  // --- the file-address gate (P2 hardening) ------------------------------------
+  //
+  // Ids and revs interpolate into the URL path: a crafted revision such as
+  // `../<target-id>` URL-normalizes onto ANOTHER route — including the
+  // administrative all-revisions delete. The address shape (exactly 64
+  // lowercase hex) is enforced before any request exists, so a hostile or
+  // buggy caller cannot reach a route it did not name.
+  private requireFileAddress(id: string, rev: string): void {
+    if (!isHex64(id) || !isHex64(rev)) {
+      throw new ApiFailureError({
+        kind: 'bad-address',
+        message: `ids and revisions are exactly 64 lowercase hex characters (id: ${JSON.stringify(id)}, rev: ${JSON.stringify(rev)}) — refusing the request`,
+      });
+    }
+  }
+
   private url(path: string): string {
     return this.baseUrl.replace(/\/+$/, '') + path;
   }
@@ -206,7 +296,7 @@ export class ApiClient {
         url: this.url(path),
         method,
         headers,
-        body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+        body: opts.rawBody !== undefined ? opts.rawBody : opts.body === undefined ? undefined : JSON.stringify(opts.body),
       });
     } catch (e) {
       throw new ApiFailureError({

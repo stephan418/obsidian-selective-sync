@@ -1,6 +1,8 @@
 import { Notice, Plugin, requestUrl } from 'obsidian';
+import type { App, PluginManifest } from 'obsidian';
 
 import { AuthError, AuthSession, OpaqueAuth } from './auth';
+import { deriveKeys, DerivedEncryptionKeys } from './crypto';
 import { ApiClient, Transport, TransportRequest, TransportResponse } from './http';
 import { Persistence, PluginData, PluginState, Settings } from './state';
 import { PasswordModal, RegisterModal, SelectiveSyncSettingTab, SettingsActions, authErrorMessage } from './ui';
@@ -30,20 +32,37 @@ class RequestUrlTransport implements Transport {
 }
 
 export default class SelectiveSyncPlugin extends Plugin {
-  private readonly transport: Transport = new RequestUrlTransport();
+  private readonly transport: Transport;
   private store!: PluginState;
+
+  /**
+   * Sign-in generation counter (review P1): logout invalidates every
+   * handshake still in flight — a login that completes after logout can
+   * otherwise write a fresh token + keys back to disk.
+   */
+  private authEpoch = 0;
 
   /** The live session, process memory (the export key never persists). */
   private session: AuthSession | null = null;
+
+  /** The derived blob/manifest keys — in memory whenever a session exists; at rest only per the remember policy. */
+  private keys: DerivedEncryptionKeys | null = null;
+
+  constructor(app: App, manifest: PluginManifest, transport?: Transport) {
+    super(app, manifest);
+    // The host seam — injectable so the sign-in races are testable off-host.
+    this.transport = transport ?? new RequestUrlTransport();
+  }
 
   async onload(): Promise<void> {
     this.store = await PluginState.load(this.persistence);
     this.addSettingTab(new SelectiveSyncSettingTab(this.app, this, this.actions()));
     const remembered = this.store.session;
     if (remembered) {
-      // Key material is re-derived at the next login (M2); the token alone
-      // keeps the session alive across vault reopens.
+      // Key material is re-derived at the next login (M2 wire); the token alone
+      // keeps the session alive across vault reopens, and cached keys ride along.
       this.session = { token: remembered.token, exportKey: '' };
+      this.keys = this.store.keys ?? null;
     }
   }
 
@@ -100,21 +119,59 @@ export default class SelectiveSyncPlugin extends Plugin {
     }).open();
   }
 
-  /** Handshake, session capture under the remember-policy, one notice either way. */
+  /**
+   * Handshake, key derivation, and capture under the remember-policy; one
+   * notice either way.
+   *
+   * The token + keys persist as ONE write (review P1) — two half-saves let
+   * a logout land between them and leave half the pair at rest. And the
+   * epoch check serializes against logout: a sign-in that finishes after
+   * the user logged out stores nothing and revokes its fresh token instead
+   * (the session's survival in process memory was never this object's to
+   * decide).
+   */
   private async performHandshake(run: () => Promise<AuthSession>): Promise<void> {
+    const epoch = this.authEpoch;
     try {
-      this.session = await run();
-      await this.store.storeSession(this.session.token);
-      new Notice(this.session.exportKey ? 'Logged in.' : 'Session restored.', 5_000);
+      const session = await run();
+      const keys = await deriveKeys(session.exportKey);
+      if (this.authEpoch !== epoch) {
+        // Logged out while this sign-in was in flight. The minted token is
+        // not ours to keep — revoke it, store nothing.
+        try {
+          await this.authService().logout(session.token);
+        } catch {
+          // an already-dead token is a noop, not an error
+        }
+        new Notice('Sign-in cancelled — you logged out while it was running.', 5_000);
+        return;
+      }
+      this.session = session;
+      this.keys = keys;
+      await this.store.storeCredentials(session.token, keys);
+      if (this.authEpoch !== epoch) {
+        // Logged out mid-save: logout already revoked and cleared; discard
+        // anything this write may have left at rest and disappear quietly.
+        this.session = null;
+        this.keys = null;
+        await this.store.clearSession();
+        return;
+      }
+      new Notice('Logged in.', 5_000);
     } catch (e) {
       this.session = null;
+      this.keys = null;
       this.noticeFailure(e);
     }
   }
 
   private async logout(): Promise<void> {
+    // Invalidate every sign-in still in flight BEFORE reading the session:
+    // one atomic view of "the user intends to be logged out".
+    this.authEpoch++;
     const token = this.session?.token;
     this.session = null;
+    this.keys = null;
     await this.store.clearSession();
     if (token) {
       try {

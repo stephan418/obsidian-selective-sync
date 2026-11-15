@@ -77,6 +77,10 @@ export class PluginState {
     return this.data.session ? { ...this.data.session } : null;
   }
 
+  get keys(): DerivedKeys | null {
+    return this.data.keys ? { ...this.data.keys } : null;
+  }
+
   async setSettings(patch: Partial<Settings>): Promise<void> {
     await this.update((d) => {
       for (const key of Object.keys(patch) as Array<keyof Settings>) {
@@ -85,24 +89,37 @@ export class PluginState {
           (d.settings[key] as unknown) = value;
         }
       }
+      // "Remember key" off means nothing credentialed sleeps at rest
+      // (review P1): flipping the flag itself wipes the token and the
+      // cached keys from data.json. The live session survives only in
+      // the plugin's process memory, which this object never held.
+      if (!d.settings.rememberKey) {
+        d.session = null;
+        d.keys = null;
+      }
     });
   }
 
   /**
-   * Session persistence policy (plan §4): the token lands in data.json only
-   * when "remember key" is on — otherwise it lives in process memory alone
-   * and the vault reopen prompts for the password again.
+   * Session + derived keys land at rest together, in ONE write (review P1):
+   * two half-writes let a logout land between them and leave one half of
+   * the pair behind on disk. The remember policy (plan §4) applies to both
+   * halves — off means process memory only, and the vault reopen prompts
+   * for the password again.
    */
-  async storeSession(token: string): Promise<void> {
+  async storeCredentials(token: string, keys: DerivedKeys): Promise<void> {
     const remember = this.data.settings.rememberKey;
     await this.update((d) => {
       d.session = remember ? { token } : null;
+      d.keys = remember ? { ...keys } : null;
     });
   }
 
+  /** Logout: wipe the token AND the cached keys — everything else survives (plan §4). */
   async clearSession(): Promise<void> {
     await this.update((d) => {
       d.session = null;
+      d.keys = null;
     });
   }
 
@@ -178,19 +195,24 @@ function normalizePendingSelections(value: unknown): Record<string, boolean> {
 
 function normalize(raw: unknown): PluginData {
   const rec = asRecord(raw);
-  const settings = asRecord(rec.settings);
+  const stored = asRecord(rec.settings);
+  const settings: Settings = {
+    serverUrl: asString(stored.serverUrl),
+    username: asString(stored.username),
+    autoSync: asBool(stored.autoSync, true),
+    rememberKey: asBool(stored.rememberKey, true),
+  };
   const deviceId = asString(rec.deviceId);
   return {
     schema: SCHEMA_VERSION,
-    settings: {
-      serverUrl: asString(settings.serverUrl),
-      username: asString(settings.username),
-      autoSync: asBool(settings.autoSync, true),
-      rememberKey: asBool(settings.rememberKey, true),
-    },
+    settings,
     deviceId: /^[0-9a-f]{8}$/.test(deviceId) ? deviceId : randomDeviceId(),
-    session: normalizeSession(rec.session),
-    keys: normalizeKeys(rec.keys),
+    // While "remember key" is off, credentials found on disk are not
+    // restored (review P1) — and load()'s immediate normalized save
+    // rewrites data.json without them, so the stale copy cannot survive
+    // a boot. The vault reopen prompts for the password again.
+    session: settings.rememberKey ? normalizeSession(rec.session) : null,
+    keys: settings.rememberKey ? normalizeKeys(rec.keys) : null,
     highWaterVersion: asCount(rec.highWaterVersion),
     snapshot: normalizeSnapshot(rec.snapshot),
     pendingSelections: normalizePendingSelections(rec.pendingSelections),

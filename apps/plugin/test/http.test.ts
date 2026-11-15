@@ -160,3 +160,126 @@ describe('transport security gate (P1)', () => {
     expect(validateServerUrl('  https://sync.lan:8420/  ')).toEqual({ ok: true, url: 'https://sync.lan:8420' });
   });
 });
+
+describe('data routes (M2: manifest + file revisions)', () => {
+  const RAW_ENVELOPE = '{"iv":"aXY=","ct":"Y3Q="}';
+
+  it('GET /api/manifest parses version + envelope, and the null bootstrap', async () => {
+    const stub = new StubTransport([
+      { status: 200, text: '{"version":0,"envelope":null}' },
+      { status: 200, text: '{"version":3,"envelope":{"iv":"aXY=","ct":"Y3Q="}}' },
+    ]);
+    const api = new ApiClient(stub, BASE);
+
+    expect(await api.getManifest('tk')).toEqual({ version: 0, envelope: null });
+    expect(await api.getManifest('tk')).toEqual({ version: 3, envelope: { iv: 'aXY=', ct: 'Y3Q=' } });
+
+    expect(stub.requests[0].url).toBe(`${BASE}/api/manifest`);
+    expect(stub.requests[0].headers.Authorization).toBe('Bearer tk');
+  });
+
+  it('refuses a malformed manifest envelope — it can never reach the decrypt path', async () => {
+    const stub = new StubTransport([{ status: 200, text: '{"version":1,"envelope":{"iv":"aXY="}}' }]);
+    const api = new ApiClient(stub, BASE);
+    await expect(api.getManifest('tk')).rejects.toMatchObject({
+      failure: { kind: 'api', code: 'malformed-envelope' },
+    });
+  });
+
+  it('PUT /api/manifest sends base_version + envelope and returns the committed version', async () => {
+    const stub = new StubTransport([{ status: 200, text: '{"version":4}' }]);
+    const api = new ApiClient(stub, BASE);
+
+    await expect(api.putManifest('tk', 3, { iv: 'aXY=', ct: 'Y3Q=' })).resolves.toEqual({ version: 4 });
+    const req = stub.last();
+    expect(req.method).toBe('PUT');
+    expect(req.url).toBe(`${BASE}/api/manifest`);
+    expect(JSON.parse(req.body ?? '{}')).toEqual({
+      base_version: 3,
+      envelope: { iv: 'aXY=', ct: 'Y3Q=' },
+    });
+    expect(req.headers.Authorization).toBe('Bearer tk');
+  });
+
+  it('PUT /api/files/:id/:rev uploads the raw envelope bytes verbatim (the rev is their sha256)', async () => {
+    const stub = new StubTransport([{ status: 204 }]);
+    const api = new ApiClient(stub, BASE);
+    const id = 'a'.repeat(64);
+    const rev = 'b'.repeat(64);
+
+    await api.putFile('tk', id, rev, RAW_ENVELOPE);
+    const req = stub.last();
+    expect(req.body).toBe(RAW_ENVELOPE); // NOT re-encoded or re-ordered
+    expect(req.url).toBe(`${BASE}/api/files/${id}/${rev}`);
+    expect(req.method).toBe('PUT');
+  });
+
+  it('an identical re-PUT is the caller’s business — the transport sends it the same way (idempotent 204)', async () => {
+    const stub = new StubTransport([{ status: 204 }, { status: 204 }]);
+    const api = new ApiClient(stub, BASE);
+    await api.putFile('tk', 'a'.repeat(64), 'b'.repeat(64), RAW_ENVELOPE);
+    await api.putFile('tk', 'a'.repeat(64), 'b'.repeat(64), RAW_ENVELOPE);
+    expect(stub.requests).toHaveLength(2);
+  });
+
+  it('GET /api/files/:id/:rev returns the exact stored bytes — never re-serialized', async () => {
+    const stub = new StubTransport([{ status: 200, text: RAW_ENVELOPE }]);
+    const api = new ApiClient(stub, BASE);
+    expect(await api.getFile('tk', 'a'.repeat(64), 'b'.repeat(64))).toBe(RAW_ENVELOPE);
+    expect(stub.last().url).toBe(`${BASE}/api/files/${'a'.repeat(64)}/${'b'.repeat(64)}`);
+  });
+
+  it('DELETE /api/files/:id/:rev posts the cleanup call (idempotent by contract)', async () => {
+    const stub = new StubTransport([{ status: 204 }]);
+    const api = new ApiClient(stub, BASE);
+    await api.deleteFile('tk', 'a'.repeat(64), 'b'.repeat(64));
+    expect(stub.last().method).toBe('DELETE');
+    expect(stub.last().url).toBe(`${BASE}/api/files/${'a'.repeat(64)}/${'b'.repeat(64)}`);
+  });
+});
+
+describe('file-address gate (P2): ids and revs are exactly 64 lowercase hex', () => {
+  const HEX = 'a'.repeat(64);
+  const BODY = '{"iv":"aXY=","ct":"Y3Q="}'; // the byte-exact envelope the raw-body path uploads
+  // The finding's shape: a rev that walks out of its path segment — the URL
+  // parser normalizes `/api/files/<id>/../<target>` onto another route,
+  // including the administrative all-revisions delete.
+  const CRAFTED = `../${'e'.repeat(64)}`;
+
+  it('refuses a crafted rev on every file route — no request is ever sent', async () => {
+    const stub = new StubTransport([]);
+    const api = new ApiClient(stub, BASE);
+    for (const attempt of [
+      () => api.getFile('tk', HEX, CRAFTED),
+      () => api.putFile('tk', HEX, CRAFTED, BODY),
+      () => api.deleteFile('tk', HEX, CRAFTED),
+      () => api.getFile('tk', CRAFTED, 'b'.repeat(64)),
+    ]) {
+      await expect(attempt()).rejects.toMatchObject({
+        failure: { kind: 'bad-address' },
+      });
+    }
+    expect(stub.requests).toHaveLength(0);
+  });
+
+  it('accepts only the exact shape: uppercase, short, and non-hex addresses are all refused', async () => {
+    const stub = new StubTransport([]);
+    const api = new ApiClient(stub, BASE);
+    const bad = [
+      'A'.repeat(64), // uppercase is not a sha256 hex emit
+      'a'.repeat(63), // short by one
+      'a'.repeat(65), // long by one
+      'g'.repeat(64), // not hex
+      '',
+    ];
+    for (const badAddress of bad) {
+      for (const attempt of [
+        () => api.getFile('tk', badAddress, 'b'.repeat(64)),
+        () => api.getFile('tk', 'a'.repeat(64), badAddress),
+      ]) {
+        await expect(attempt()).rejects.toMatchObject({ failure: { kind: 'bad-address' } });
+      }
+    }
+    expect(stub.requests).toHaveLength(0);
+  });
+});
