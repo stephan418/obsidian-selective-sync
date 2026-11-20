@@ -1,0 +1,11 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+*.tfplan
+# tfvars carry the registration token, the registry push secret and the
+# OPAQUE setup variable - secret-grade, same as the state. Keep
+# .terraform.lock.hcl tracked (dependency lockfile).
+*.tfvars
+*.tfvars.*
+*.tfvars.json

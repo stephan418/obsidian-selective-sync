@@ -1,0 +1,21 @@
+# OS / editor
+.DS_Store
+
+# Local env files - never commit secrets
+.env
+.env.local
+
+# Terraform local artifacts. State and tfvars hold the registration token,
+# the S3 secret key and (production posture) the OPAQUE server setup;
+# .terraform/ is the provider plugin cache. Keep terraform.lock.hcl tracked.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+*.tfvars.json
+crash.log
+
+# OPAQUE server-setup export from the split runbook (apps/server/terraform/README.md):
+# server_setup.bin and any base64 of it are key material, not source
+server_setup.bin*
