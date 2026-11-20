@@ -1,0 +1,120 @@
+# Offline plans only: no cloud API calls, Docker builds, or real resources.
+# Run with Terraform >= 1.9: terraform test
+mock_provider "scaleway" {
+  override_during = plan
+
+  mock_resource "scaleway_account_project" {
+    defaults = {
+      id = "11111111-1111-4111-8111-111111111111"
+    }
+  }
+
+  # Simulate a different provider-default project. Omitting an explicit
+  # project assignment must fail the isolation assertions below.
+  mock_resource "scaleway_object_bucket" {
+    defaults = {
+      project_id = "22222222-2222-4222-8222-222222222222"
+    }
+  }
+
+  mock_resource "scaleway_registry_namespace" {
+    defaults = {
+      project_id = "22222222-2222-4222-8222-222222222222"
+      endpoint   = "rg.fr-par.scw.cloud/selective-sync-test"
+    }
+  }
+
+  mock_resource "scaleway_container_namespace" {
+    defaults = {
+      project_id = "22222222-2222-4222-8222-222222222222"
+    }
+  }
+
+  mock_resource "scaleway_iam_api_key" {
+    defaults = {
+      default_project_id = "22222222-2222-4222-8222-222222222222"
+    }
+  }
+}
+
+mock_provider "docker" {
+  override_during = plan
+}
+
+variables {
+  sync_username            = "isolation-test"
+  registration_token       = "test-only-registration-token"
+  docker_registry_password = "test-only-registry-password"
+}
+
+run "local_build_uses_dedicated_project" {
+  command = plan
+
+  assert {
+    condition = alltrue([
+      scaleway_object_bucket.data.project_id == scaleway_account_project.main.id,
+      scaleway_registry_namespace.main.project_id == scaleway_account_project.main.id,
+      scaleway_container_namespace.main.project_id == scaleway_account_project.main.id,
+      scaleway_iam_api_key.storage.default_project_id == scaleway_account_project.main.id,
+      toset(scaleway_iam_policy.storage.rule[0].project_ids) == toset([scaleway_account_project.main.id]),
+      output.project_id == scaleway_account_project.main.id,
+    ])
+    error_message = "Storage, registry, containers, and runtime credentials must use only the dedicated project."
+  }
+
+  assert {
+    condition     = !scaleway_account_project.main.delete_with_resources && !scaleway_object_bucket.data.force_destroy
+    error_message = "Destroy must not cascade through leftover project resources or purge bucket objects."
+  }
+}
+
+run "prebuilt_image_uses_dedicated_project" {
+  command = plan
+
+  override_resource {
+    target          = scaleway_account_project.main
+    override_during = plan
+    values = {
+      # Same initial UUID groups: bucket uniqueness must not rely on those alone.
+      id = "11111111-1111-4111-8111-222222222222"
+    }
+  }
+
+  variables {
+    build_and_push           = false
+    image                    = "rg.fr-par.scw.cloud/selective-sync-test/server:v1"
+    docker_registry_password = null
+  }
+
+  assert {
+    condition = alltrue([
+      scaleway_object_bucket.data.project_id == scaleway_account_project.main.id,
+      scaleway_registry_namespace.main.project_id == scaleway_account_project.main.id,
+      scaleway_container_namespace.main.project_id == scaleway_account_project.main.id,
+      scaleway_iam_api_key.storage.default_project_id == scaleway_account_project.main.id,
+      toset(scaleway_iam_policy.storage.rule[0].project_ids) == toset([scaleway_account_project.main.id]),
+    ])
+    error_message = "Using a prebuilt image must preserve the dedicated-project boundary."
+  }
+
+  assert {
+    condition     = output.bucket_name != run.local_build_uses_dedicated_project.bucket_name
+    error_message = "Different projects with the same prefix must receive distinct bucket names."
+  }
+}
+
+run "maximum_prefix_produces_valid_bucket_name" {
+  command = plan
+
+  variables {
+    name_prefix = "abcdefghijklmnopqrstuvwxyz1234"
+  }
+
+  assert {
+    condition = (
+      length(output.bucket_name) <= 63 &&
+      can(regex("^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$", output.bucket_name))
+    )
+    error_message = "A maximum-length prefix must produce a valid S3 bucket name of at most 63 characters."
+  }
+}
