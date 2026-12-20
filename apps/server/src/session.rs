@@ -231,17 +231,23 @@ impl<'r> FromRequest<'r> for Authenticated {
         };
 
         let Some(header) = req.headers().get_one("Authorization") else {
+            crate::logging::auth_failure(req, "missing Authorization header");
             return unauthorized();
         };
 
         let Some(token) = header.strip_prefix("Bearer ") else {
+            crate::logging::auth_failure(req, "Authorization header is not 'Bearer <token>'");
             return unauthorized();
         };
 
-        match app.sessions.verify(token).await {
-            Ok(()) => Outcome::Success(Authenticated(token.to_string())),
-
-            Err(()) => unauthorized(),
+        if app.sessions.verify(token).await.is_ok() {
+            Outcome::Success(Authenticated(token.to_string()))
+        } else {
+            crate::logging::auth_failure(
+                req,
+                "bearer token rejected (unknown, expired, or revoked)",
+            );
+            unauthorized()
         }
     }
 }

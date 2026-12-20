@@ -148,6 +148,7 @@ impl<'r> rocket::request::FromRequest<'r> for RegistrationToken {
         if registration_token_ok(presented, &app.registration_token) {
             rocket::request::Outcome::Success(RegistrationToken)
         } else {
+            crate::logging::auth_failure(req, "registration token missing or invalid");
             forbidden()
         }
     }
@@ -254,15 +255,23 @@ pub async fn register_finish(
 #[rocket::post("/login", data = "<body>")]
 pub async fn login(
     state: &State<AppState>,
+    info: crate::logging::RequestInfo,
     body: rocket::serde::json::Json<LoginBody>,
 ) -> ApiResult<rocket::serde::json::Json<LoginResponseBody>> {
     if let Err(wait) = state.limiter.begin() {
+        info.auth_failure(&format!(
+            "login throttled (retry after {}s)",
+            wait.as_secs().max(1)
+        ));
         return Err(ApiError::throttled(wait.as_secs().max(1)));
     }
 
     let credential = match state.store.get(store::KEY_CREDENTIAL).await {
         Ok(bytes) => bytes,
-        Err(object_store::Error::NotFound { .. }) => return Err(ApiError::not_registered()),
+        Err(object_store::Error::NotFound { .. }) => {
+            info.auth_failure("login attempted but no account is registered yet");
+            return Err(ApiError::not_registered());
+        }
         Err(other) => return Err(ApiError::from(other)),
     };
 
@@ -332,6 +341,7 @@ pub async fn login(
 #[rocket::post("/login/finish", data = "<body>")]
 pub async fn login_finish(
     state: &State<AppState>,
+    info: crate::logging::RequestInfo,
     body: rocket::serde::json::Json<LoginFinishBody>,
 ) -> ApiResult<rocket::serde::json::Json<LoginFinishResponseBody>> {
     let handshake = {
@@ -339,15 +349,15 @@ pub async fn login_finish(
         handshakes.remove(&body.handle)
     };
 
-    let login_state = match handshake {
-        Some((login_state, created)) => {
-            if Instant::now().duration_since(created) >= state.handle_ttl {
-                return Err(ApiError::bad_handle());
-            }
-            login_state
-        }
-        None => return Err(ApiError::bad_handle()),
+    let Some((login_state, created)) = handshake else {
+        info.auth_failure("login finish with an unknown handle");
+        return Err(ApiError::bad_handle());
     };
+
+    if Instant::now().duration_since(created) >= state.handle_ttl {
+        info.auth_failure("login finish with an expired handle");
+        return Err(ApiError::bad_handle());
+    }
 
     let ke3 = CredentialFinalization::<Suite>::deserialize(&b64_decode(&body.request)?)
         .map_err(|e| ApiError::bad_request_with(&format!("invalid KE3: {e}")))?;
@@ -360,9 +370,16 @@ pub async fn login_finish(
         },
     };
 
-    let result = login_state
-        .finish(ke3, params)
-        .map_err(|_: opaque_ke::errors::ProtocolError| ApiError::forbidden())?;
+    let result =
+        login_state
+            .finish(ke3, params)
+            .map_err(|_: opaque_ke::errors::ProtocolError| {
+                // A failed KE3 is a failed online password guess — the one
+                // auth failure that happens inside a handler, so it is logged
+                // here (guard rejections are logged in the guards).
+                info.auth_failure("login failed: key confirmation rejected (wrong credentials)");
+                ApiError::forbidden()
+            })?;
 
     let _ = result.session_key;
 

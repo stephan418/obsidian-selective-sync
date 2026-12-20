@@ -2,6 +2,7 @@ mod auth;
 mod config;
 mod error;
 mod files;
+mod logging;
 mod manifest;
 mod session;
 mod state;
@@ -33,6 +34,10 @@ async fn build_rocket(cfg: config::Config) -> rocket::Rocket<rocket::Build> {
 
     rocket::custom(config::launch_figment(&cfg))
         .manage(app)
+        // Every requested path + client IP is logged here (and again with
+        // the response status); failed auth attempts are logged at their
+        // rejection points in session.rs / auth.rs.
+        .attach(logging::RequestLogger)
         .mount("/", routes![index])
         .mount(
             "/api",
