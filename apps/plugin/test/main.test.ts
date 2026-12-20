@@ -976,3 +976,50 @@ describe('triggers & surfaces (M5)', () => {
   });
 });
 
+// The log-file wiring: Obsidian keeps no log file of its own (console.*
+// reaches only the devtools console), so when the host exposes manifest.dir
+// + the vault adapter the plugin also appends every request line to a
+// bounded log file in its own plugin directory — recoverable after restart.
+describe('request log file (wiring)', () => {
+  it('request lines land in .obsidian/plugins/<id>/selective-sync.log on unload — and never contain the bearer', async () => {
+    const stub = new StubTransport([{ status: 200, text: '{"username":"alice"}' }]);
+    const workspace = new Workspace();
+    const vault = new MockVault();
+    const files = new Map<string, string>();
+    const adapter = {
+      stat: async (p: string): Promise<{ size: number } | null> =>
+        files.has(p) ? { size: (files.get(p) as string).length } : null,
+      read: async (p: string): Promise<string> => files.get(p) ?? '',
+      write: async (p: string, d: string): Promise<void> => {
+        files.set(p, d);
+      },
+      append: async (p: string, d: string): Promise<void> => {
+        files.set(p, (files.get(p) ?? '') + d);
+      },
+    };
+    const app = { vault: Object.assign(vault, { adapter }), workspace } as unknown as App;
+    const manifest = { id: 'selective-sync', dir: '.obsidian/plugins/selective-sync' } as unknown as PluginManifest;
+    const plugin = new SelectiveSyncPlugin(app, manifest, stub);
+    await plugin.onload();
+
+    const s = seams(plugin);
+    await loggedIn(s, 'secret-bearer-xyz');
+    await s.testConnection(); // one GET /api/whoami through the stub transport
+    await plugin.onunload(); // flushes the log file
+
+    const log = files.get('.obsidian/plugins/selective-sync/selective-sync.log') ?? '';
+    expect(log).toContain(`--> GET ${BASE}/api/whoami`);
+    expect(log).toContain(`<-- GET ${BASE}/api/whoami 200`);
+    expect(log).not.toContain('secret-bearer-xyz'); // headers are never logged
+  });
+
+  it('without manifest.dir (tests, stripped hosts) the plugin logs to the console only — nothing crashes', async () => {
+    const { plugin } = makePlugin([{ status: 200, text: '{"username":"alice"}' }]);
+    await plugin.onload();
+    const s = seams(plugin);
+    await loggedIn(s);
+    await expect(s.testConnection()).resolves.toBeUndefined();
+    await expect(plugin.onunload()).resolves.toBeUndefined();
+  });
+});
+

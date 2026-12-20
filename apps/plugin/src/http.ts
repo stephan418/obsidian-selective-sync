@@ -7,6 +7,7 @@
 // registration routes, and every non-2xx parsed as `{"error": <code>}` —
 // callers match on codes, never on HTTP statuses.
 
+import { Logger, consoleLogger } from './log';
 import { isHex64 } from './validate';
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE';
@@ -252,6 +253,7 @@ export class ApiClient {
   constructor(
     private readonly transport: Transport,
     private readonly baseUrl: string,
+    private readonly logger: Logger = consoleLogger,
   ) {}
 
   /** Cheap session check (plan §3): `200 {"username"}` or a typed failure. */
@@ -403,6 +405,7 @@ export class ApiClient {
     // an insecure base URL, whatever the settings allowed to be typed.
     const check = validateServerUrl(this.baseUrl);
     if (!check.ok) {
+      this.logger.log('warn', `refused ${method} ${path} before sending: ${check.message}`);
       throw new ApiFailureError({ kind: 'transport-refused', code: 'insecure-url', message: check.message });
     }
 
@@ -413,15 +416,22 @@ export class ApiClient {
     if (opts.bearer !== undefined) {
       headers.Authorization = `Bearer ${opts.bearer}`;
     }
+    // Request logging: one line out, one line back — method + URL only, never
+    // headers (bearer/registration tokens) or bodies (envelopes). The URL is
+    // safe: validateServerUrl above refuses any URL with embedded credentials.
+    const url = this.url(path);
+    const startedAt = Date.now();
+    this.logger.log('debug', `--> ${method} ${url}`);
     let res: TransportResponse;
     try {
       res = await this.transport.request({
-        url: this.url(path),
+        url,
         method,
         headers,
         body: opts.rawBody !== undefined ? opts.rawBody : opts.body === undefined ? undefined : JSON.stringify(opts.body),
       });
     } catch (e) {
+      this.logger.log('warn', `<-- ${method} ${url} transport error after ${Date.now() - startedAt} ms: ${e instanceof Error ? e.message : String(e)}`);
       // §13.43: an in-transport refusal keeps its typed shape — the
       // transport refused the redirect BEFORE any second hop, and the
       // caller sees `redirected`, never an unrelated network fault.
@@ -437,18 +447,27 @@ export class ApiClient {
     // follow — fail closed whether or not the transport would have followed.
     if (REDIRECT_STATUSES.has(res.status)) {
       const location = headerValue(res.headers, 'Location');
+      this.logger.log('warn', `<-- ${method} ${url} ${res.status}${location ? ` → ${location}` : ''} refused — redirects are never followed`);
       throw new ApiFailureError({
         kind: 'transport-refused',
         code: 'redirected',
         message: `the server answered ${res.status}${location ? ` → ${location}` : ''} — this client never follows redirects on authenticated requests`,
       });
     }
+    this.logger.log(res.status < 400 ? 'debug' : 'warn', `<-- ${method} ${url} ${res.status} in ${Date.now() - startedAt} ms`);
     return res;
   }
 
   private async callText(method: HttpMethod, path: string, opts: CallOptions): Promise<TransportResponse> {
     const res = await this.raw(method, path, opts);
-    if (res.status < 200 || res.status >= 300) throw parseApiFailure(res);
+    if (res.status < 200 || res.status >= 300) {
+      const failure = parseApiFailure(res);
+      if (failure.failure.kind === 'api') {
+        const retry = failure.failure.retryAfter !== undefined ? ` (retry after ${failure.failure.retryAfter}s)` : '';
+        this.logger.log('warn', `${method} ${path} failed: ${res.status} ${failure.failure.code}${retry}`);
+      }
+      throw failure;
+    }
     return res;
   }
 

@@ -14,6 +14,7 @@ import {
   TransportResponse,
   normalizeServerUrl,
 } from './http';
+import { FileLogger, LogFileAdapter, Logger, buildPluginLogger, consoleLogger } from './log';
 import { SelectionOps, SelectionRow } from './selection';
 import { Persistence, PluginData, PluginState, Settings, UnsupportedSchemaError } from './state';
 import { DEBOUNCE_MS, DebouncedTrigger, hostTimers, IntervalTrigger, REMOTE_POLL_MS } from './triggers';
@@ -244,6 +245,8 @@ class ObsidianVault implements VaultStore {
 
 export default class SelectiveSyncPlugin extends Plugin {
   private readonly transport: Transport;
+  private readonly logger: Logger = consoleLogger;
+  private logFile: FileLogger | null = null;
   private store!: PluginState;
 
   /**
@@ -263,6 +266,16 @@ export default class SelectiveSyncPlugin extends Plugin {
     super(app, manifest);
     // The host seam — injectable so the sign-in races are testable off-host.
     this.transport = transport ?? defaultHostTransport(); // §13.43: the desktop host refuses redirects IN the transport
+    // The log sinks: always the dev console; plus a bounded log file in the
+    // plugin's own directory (`.obsidian/plugins/<id>/selective-sync.log`)
+    // when the host exposes manifest.dir + the vault adapter — Obsidian
+    // itself keeps no log file, so without this the lines are unrecoverable
+    // after the console closes. Tests (manifest.dir undefined) get the
+    // console only.
+    const adapter = this.app.vault.adapter as unknown as LogFileAdapter | undefined;
+    const built = buildPluginLogger(this.manifest.dir, adapter);
+    this.logger = built.logger;
+    this.logFile = built.fileLogger;
   }
 
   async onload(): Promise<void> {
@@ -338,10 +351,11 @@ export default class SelectiveSyncPlugin extends Plugin {
   }
 
   /** The host tears the plugin down: disarm the pending watcher AND the run already in the air (review P2). */
-  onunload(): void {
+  async onunload(): Promise<void> {
     this.autoSync?.cancel();
     this.remotePoll?.cancel(); // the recurring arm dies with the plugin (§13.31's teardown discipline)
     this.cancelled = true; // the engine's switch: no further vault change, no publish
+    await this.logFile?.dispose(); // flush the log file's pending lines before teardown
   }
 
   // --- the sync wiring (M3) ------------------------------------------------------
@@ -477,7 +491,7 @@ export default class SelectiveSyncPlugin extends Plugin {
     // server never adjudicates against this one's manifest.
     const report: RunReport = await this.engine.run(
       { token: this.session.token, keys: this.keys },
-      new ApiClient(this.transport, issuer),
+      new ApiClient(this.transport, issuer, this.logger),
       this.store.historyFor(issuer),
     );
     this.setSyncStatus(this.statusText(report));
@@ -561,7 +575,7 @@ export default class SelectiveSyncPlugin extends Plugin {
    */
   private authService(): OpaqueAuth {
     const { serverUrl, username } = this.store.settings;
-    return new OpaqueAuth(new ApiClient(this.transport, serverUrl), {
+    return new OpaqueAuth(new ApiClient(this.transport, serverUrl, this.logger), {
       username,
       serverUrl,
     });
@@ -578,7 +592,7 @@ export default class SelectiveSyncPlugin extends Plugin {
    * its own server, leaving the session live at the issuer.
    */
   private issuerApi(serverUrl: string): ApiClient {
-    return new ApiClient(this.transport, serverUrl);
+    return new ApiClient(this.transport, serverUrl, this.logger);
   }
 
   private promptLogin(): void {

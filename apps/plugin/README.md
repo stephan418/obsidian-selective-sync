@@ -46,6 +46,19 @@ environment variables), then in the plugin settings:
    device also polls the server about every five minutes, so remote edits
    arrive without any local trigger.
 
+## Logs
+
+Every HTTP request the plugin makes (method, URL, status, latency — never
+headers or bodies, so no tokens) is logged to two sinks:
+
+- the developer console (`Ctrl/Cmd+Shift+I`) — ephemeral, Obsidian keeps
+  no console log of its own;
+- a bounded log file at `.obsidian/plugins/selective-sync/selective-sync.log`
+  inside the vault folder (written through the vault adapter, so it works on
+  mobile too). The file keeps the most recent ~1 MiB; older lines rotate
+  out. It is flushed a couple of seconds after activity and on unload, so it
+  is recoverable after a restart — attach it when reporting a sync problem.
+
 ## Security posture
 
 - The password exists only inside a login handshake; it is never written

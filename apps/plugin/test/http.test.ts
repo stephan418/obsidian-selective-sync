@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { ApiFailureError, ApiClient, headerValue, serverUrlProblem, validateServerUrl } from '../src/http';
 import { TransportRedirectedError } from '../src/http';
+import type { Logger, LogLevel } from '../src/log';
 import { FetchTransport, StubTransport } from './fixtures';
 
 // The wire rules (plan §3): bearer on data routes, the enrollment-token
@@ -437,5 +438,111 @@ describe('reconciliation inventory (M4): GET /api/files', () => {
         failure: { kind: 'api', status: 200, code: 'malformed-inventory' },
       });
     }
+  });
+});
+
+// Request logging: every call through ApiClient logs one line out and one
+// line back (method, URL, status, latency); failures add the server error
+// code at warn level. Headers and bodies are never logged — the bearer and
+// registration tokens and the envelopes must not appear in any line.
+
+class CapturingLogger implements Logger {
+  readonly lines: Array<{ level: LogLevel; message: string }> = [];
+
+  log(level: LogLevel, message: string): void {
+    this.lines.push({ level, message });
+  }
+
+  text(): string {
+    return this.lines.map((l) => l.message).join('\n');
+  }
+}
+
+describe('request logging', () => {
+  it('logs each request and its response status, and never logs secrets', async () => {
+    const stub = new StubTransport([{ status: 200, text: '{"username":"alice"}' }]);
+    const logger = new CapturingLogger();
+    const api = new ApiClient(stub, BASE, logger);
+
+    expect(await api.whoami('super-secret-bearer')).toBe('alice');
+
+    expect(logger.lines.some((l) => l.level === 'debug' && l.message === `--> GET ${BASE}/api/whoami`)).toBe(true);
+    expect(logger.lines.some((l) => l.level === 'debug' && l.message.startsWith(`<-- GET ${BASE}/api/whoami 200 in `))).toBe(true);
+    // the token rides the header — no log line may contain it
+    expect(logger.text()).not.toContain('super-secret-bearer');
+  });
+
+  it('never logs the registration secret on the registration calls', async () => {
+    const stub = new StubTransport([
+      { status: 200, text: '{"response":"r"}' },
+      { status: 204 },
+    ]);
+    const logger = new CapturingLogger();
+    const api = new ApiClient(stub, BASE, logger);
+
+    await api.registerStart('req', 'bootstrap-secret-value');
+    await api.registerFinish('upload', 'bootstrap-secret-value');
+
+    expect(logger.lines).toHaveLength(4); // --> / <-- for each of the two calls
+    expect(logger.text()).not.toContain('bootstrap-secret-value');
+    expect(logger.text()).not.toContain('"request":"req"');
+    expect(logger.text()).not.toContain('"upload"');
+  });
+
+  it('logs a non-2xx at warn level with the server error code', async () => {
+    const stub = new StubTransport([{ status: 401, text: '{"error":"unauthorized"}' }]);
+    const logger = new CapturingLogger();
+    const api = new ApiClient(stub, BASE, logger);
+
+    await expect(api.whoami('t')).rejects.toBeInstanceOf(ApiFailureError);
+
+    const responseLine = logger.lines.find((l) => l.message.startsWith('<--'));
+    expect(responseLine?.level).toBe('warn');
+    expect(responseLine?.message).toContain('401');
+    expect(logger.lines.some((l) => l.level === 'warn' && l.message.includes('GET /api/whoami failed: 401 unauthorized'))).toBe(true);
+  });
+
+  it('logs the retry-after on a throttled login', async () => {
+    const stub = new StubTransport([{ status: 429, headers: { 'Retry-After': '17' }, text: '{"error":"throttled"}' }]);
+    const logger = new CapturingLogger();
+    const api = new ApiClient(stub, BASE, logger);
+
+    await expect(api.loginStart('ke1')).rejects.toMatchObject({ failure: { kind: 'api', code: 'throttled' } });
+    expect(logger.lines.some((l) => l.level === 'warn' && l.message.includes('POST /api/auth/login failed: 429 throttled (retry after 17s)'))).toBe(true);
+  });
+
+  it('logs a refused insecure request at warn level without sending anything', async () => {
+    const stub = new StubTransport();
+    const logger = new CapturingLogger();
+    const api = new ApiClient(stub, 'http://sync.lan:8420', logger);
+
+    await expect(api.whoami('secret-bearer')).rejects.toMatchObject({
+      failure: { kind: 'transport-refused', code: 'insecure-url' },
+    });
+    expect(stub.requests).toHaveLength(0);
+    expect(logger.lines.some((l) => l.level === 'warn' && l.message.startsWith('refused GET /api/whoami before sending:'))).toBe(true);
+    expect(logger.text()).not.toContain('secret-bearer');
+  });
+
+  it('logs a transport error at warn level', async () => {
+    const stub = new StubTransport([]); // empty queue -> the stub throws
+    const logger = new CapturingLogger();
+    const api = new ApiClient(stub, BASE, logger);
+
+    await expect(api.whoami('t')).rejects.toMatchObject({ failure: { kind: 'network' } });
+    expect(logger.lines.some((l) => l.level === 'warn' && l.message.includes(`<-- GET ${BASE}/api/whoami transport error after `))).toBe(true);
+  });
+
+  it('logs a refused redirect at warn level', async () => {
+    const stub = new StubTransport([{ status: 302, headers: { Location: 'http://attacker.example/catch' }, text: '' }]);
+    const logger = new CapturingLogger();
+    const api = new ApiClient(stub, BASE, logger);
+
+    await expect(api.loginStart('ke1')).rejects.toMatchObject({
+      failure: { kind: 'transport-refused', code: 'redirected' },
+    });
+    expect(
+      logger.lines.some((l) => l.level === 'warn' && l.message.includes('302') && l.message.includes('refused')),
+    ).toBe(true);
   });
 });
