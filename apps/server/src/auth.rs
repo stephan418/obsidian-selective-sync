@@ -14,6 +14,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::session::{b64_decode as b64_decode_opt, b64_encode};
 use crate::state::AppState;
 use crate::store;
+use crate::throttle::LoginLimitError;
 
 /// OPAQUE-ristretto255-SHA-512 suite, Argon2id KSF. The KSF type exists
 /// for suite parity only - the server never executes it; password
@@ -250,20 +251,30 @@ pub async fn register_finish(
 /// each password guess locally, right after unblinding the OPRF output and
 /// recovering the envelope, so every KE1 -> KE2 exchange is one online
 /// guess - charged up front, atomically, with no failure accounting to
-/// race or lag behind abuse (governor's GCRA `check` is the atomic
-/// check-and-record).
+/// race or lag behind abuse. The persistent GCRA state uses a conditional
+/// write, so the check-and-record remains atomic across overlapping instances.
 #[rocket::post("/login", data = "<body>")]
 pub async fn login(
     state: &State<AppState>,
     info: crate::logging::RequestInfo,
     body: rocket::serde::json::Json<LoginBody>,
 ) -> ApiResult<rocket::serde::json::Json<LoginResponseBody>> {
-    if let Err(wait) = state.limiter.begin() {
-        info.auth_failure(&format!(
-            "login throttled (retry after {}s)",
-            wait.as_secs().max(1)
-        ));
-        return Err(ApiError::throttled(wait.as_secs().max(1)));
+    match state.limiter.begin().await {
+        Ok(()) => {}
+        Err(LoginLimitError::Throttled(wait)) => {
+            info.auth_failure(&format!(
+                "login throttled (retry after {}s)",
+                wait.as_secs().max(1)
+            ));
+            return Err(ApiError::throttled(wait.as_secs().max(1)));
+        }
+        Err(LoginLimitError::Store(error)) => return Err(ApiError::from(error)),
+        Err(LoginLimitError::Corrupt(detail)) => return Err(ApiError::internal(&detail)),
+        Err(LoginLimitError::Contended) => {
+            return Err(ApiError::internal(
+                "login limiter changed too frequently; retry the request",
+            ));
+        }
     }
 
     let credential = match state.store.get(store::KEY_CREDENTIAL).await {
@@ -734,6 +745,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_between_handshake_messages_is_retryable() {
+        let cfg = test_config("restart-handshake");
+        let first = Client::tracked(crate::build_rocket(cfg.clone()).await)
+            .await
+            .expect("first rocket");
+        register_as(&first, PASSWORD, Some(USERNAME))
+            .await
+            .expect("registration");
+
+        let (handle, ke3) = login_transcript(&first, PASSWORD, Some(USERNAME))
+            .await
+            .expect("first login transcript");
+
+        // Boot a replacement against the same store between KE1 and KE3.
+        let second = Client::tracked(crate::build_rocket(cfg).await)
+            .await
+            .expect("replacement rocket");
+        let (status, json) = finish_login(&second, &handle, &ke3).await;
+        assert_eq!(status, 400);
+        assert_eq!(json["error"], "bad-handle");
+
+        // The client-style recovery starts a fresh handshake on the replacement.
+        let (handle, ke3) = login_transcript(&second, PASSWORD, Some(USERNAME))
+            .await
+            .expect("replacement login transcript");
+        let (status, json) = finish_login(&second, &handle, &ke3).await;
+        assert_eq!(status, 200, "fresh handshake succeeds after restart");
+        let token = json["token"].as_str().expect("token").to_string();
+
+        // The session write is visible to the old instance too; it re-reads
+        // the shared store rather than relying on its boot-time cache.
+        let response = first
+            .get("/api/whoami")
+            .header(rocket::http::Header::new(
+                "Authorization",
+                format!("Bearer {token}"),
+            ))
+            .dispatch()
+            .await;
+        assert_eq!(response.status().code, 200);
+    }
+
+    #[tokio::test]
     async fn handle_is_one_shot() {
         let client = test_client("one-shot-handle").await;
 
@@ -1116,29 +1170,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expired_sessions_are_refused() {
-        let mut cfg = test_config("expired-session");
-        cfg.session_ttl_days = 0; // zero TTL: already expired at mint
+    #[should_panic(expected = "SESSION_TTL_DAYS must be greater than zero")]
+    async fn zero_session_ttl_is_rejected_at_boot() {
+        let mut cfg = test_config("zero-session-ttl");
+        cfg.session_ttl_days = 0;
 
-        let client = Client::tracked(crate::build_rocket(cfg).await)
-            .await
-            .expect("rocket");
-
-        register_as(&client, PASSWORD, Some(USERNAME))
-            .await
-            .expect("registration");
-
-        let (handle, ke3) = login_transcript(&client, PASSWORD, Some(USERNAME))
-            .await
-            .expect("login transcript");
-
-        let (status, json) = finish_login(&client, &handle, &ke3).await;
-        assert_eq!(status, 200, "mint succeeds; expiry is later");
-
-        let token = json["token"].as_str().expect("token");
-
-        let (status, json) = authorized_get(&client, "/api/whoami", Some(token)).await;
-        assert_eq!(status, 401, "expired token must be refused");
-        assert_eq!(json["error"], "unauthorized");
+        let _ = crate::build_rocket(cfg).await;
     }
 }

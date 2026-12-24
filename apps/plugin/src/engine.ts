@@ -76,6 +76,8 @@ export type RunOutcome =
 
 export interface RunReport {
   outcome: RunOutcome;
+  /** True when the server rejected the bearer token; the host must require login. */
+  loginRequired: boolean;
   /** The version trusted (served or committed), 0 when nothing was. */
   version: number;
   uploaded: number;
@@ -149,6 +151,12 @@ export class SyncEngine {
   /** The history slice pinned with the api (§13.39): one server's truth, held for the launch's whole life. */
   private activeHistory: HistoryView | null = null;
   private pending: { session: EngineSession; api: SyncApi; history: HistoryView } | null = null;
+  /**
+   * Callers that arrived while a run was active. They are resolved with the
+   * follow-up's report (or the current auth failure), never by re-reading
+   * `busy` after an await: a fast follow-up may already have cleared it.
+   */
+  private waiters: Array<(report: RunReport) => void> = [];
 
   constructor(
     private readonly defaultApi: SyncApi,
@@ -168,8 +176,8 @@ export class SyncEngine {
 
   /**
    * Single-flight entry (root §8): a run already in the air absorbs this
-   * call — a dirty flag arms exactly one follow-up — and every caller
-   * awaits the run that actually happens. Each caller pins the api (the
+   * call — a dirty flag arms exactly one follow-up — and every queued
+   * caller receives that follow-up's report. Each caller pins the api (the
    * endpoint plus credential, §13.30/§13.37) and — with it — that
    * server's HISTORY slice (§13.39) for its own launch; a queued
    * caller's session, api, and history become the pending triple the
@@ -183,11 +191,14 @@ export class SyncEngine {
     const view = history ?? this.state.historyFor(DEFAULT_HISTORY_KEY);
     if (this.busy === null) {
       this.busy = this.launch(session, client, view);
-    } else {
-      this.dirty = true;
-      this.pending = { session, api: client, history: view };
+      return this.busy;
     }
-    return this.busy;
+
+    this.dirty = true;
+    this.pending = { session, api: client, history: view };
+    return new Promise<RunReport>((resolve) => {
+      this.waiters.push(resolve);
+    });
   }
 
   /** Runs now, then once more if a trigger armed the dirty flag; always resolves. */
@@ -199,21 +210,36 @@ export class SyncEngine {
       report = await this.executeRun(session);
     } catch (e) {
       report = emptyReport('failed');
+      report.loginRequired = isUnauthorized(e);
       report.errors.push(describe(e));
     }
     this.last = report;
     this.busy = null;
     this.activeApi = null;
     this.activeHistory = null;
-    if (this.dirty) {
+    const waiters = this.waiters;
+    this.waiters = [];
+    if (report.loginRequired) {
+      // Do not launch a queued follow-up with the credential that just failed.
+      // Every queued caller still learns about the auth failure.
+      this.dirty = false;
+      this.pending = null;
+      for (const resolve of waiters) resolve(report);
+    } else if (this.dirty) {
       this.dirty = false;
       const next = this.pending;
       this.pending = null;
-      if (next !== null) {
-        this.busy = this.launch(next.session, next.api, next.history);
-      } else {
-        this.busy = this.launch(session, api, history);
+      const followUp = next !== null
+        ? this.launch(next.session, next.api, next.history)
+        : this.launch(session, api, history);
+      this.busy = followUp;
+      for (const resolve of waiters) {
+        void followUp.then(resolve);
       }
+    } else {
+      // A waiter always arms dirty; this is only a defensive fallback for
+      // future changes to the single-flight state machine.
+      for (const resolve of waiters) resolve(report);
     }
     return report;
   }
@@ -390,6 +416,7 @@ export class SyncEngine {
           merged = out;
         }
       } catch (e) {
+        if (isUnauthorized(e)) throw e;
         if (e instanceof ApiFailureError && e.failure.kind === 'api' && e.failure.status === 404) {
           blobGone = true;
           continue;
@@ -815,7 +842,8 @@ export class SyncEngine {
     for (const [id, staged] of staging) {
       try {
         await this.bound().putFile(session.token, id, staged.rev, staged.raw);
-      } catch {
+      } catch (e) {
+        if (isUnauthorized(e)) throw e;
         // An unrestorable revision fails the run cleanly below: the commit
         // never lands, nothing settles, and the §13.11 staging is rebuilt.
         throw new Error(`the staged revision ${id}/${staged.rev} could not be published`);
@@ -849,7 +877,8 @@ export class SyncEngine {
     for (const [rev, id] of ctx.revisionsToForget) {
       try {
         await this.bound().deleteFile(session.token, id, rev);
-      } catch {
+      } catch (e) {
+        if (isUnauthorized(e)) throw e;
         // cleanup is idempotent; a lost delete falls to the reclamation duty (M4)
       }
     }
@@ -886,7 +915,8 @@ export class SyncEngine {
     let inventory: ServerInventory;
     try {
       inventory = await this.bound().listFiles(session.token);
-    } catch {
+    } catch (e) {
+      if (isUnauthorized(e)) throw e;
       // The bootstrap commit must never outpace the capture that shields
       // the pre-epoch blobs: without a baseline the epoch could be born
       // (and the duty armed) on this very run. Fail the run; the retry
@@ -944,7 +974,8 @@ export class SyncEngine {
    * lost cleanup delete (the catch above) eventually lands here. A missing server
    * clock suspends the duty; a failed listing or delete merely defers it to
    * a later run. Failures are swallowed: reclamation is opportunistic
-   * hygiene, never a run outcome.
+   * hygiene, never a run outcome. Authentication failures are the exception:
+   * they propagate so the host can require a fresh login.
    *
    * Returns the manifest version the deletes were pinned at — the version the
    * caller must settle to — or null when no delete happened (the caller
@@ -965,7 +996,8 @@ export class SyncEngine {
     let inventory: ServerInventory;
     try {
       inventory = await this.bound().listFiles(session.token);
-    } catch {
+    } catch (e) {
+      if (isUnauthorized(e)) throw e;
       return null; // no inventory, no reclamation — a later run tries again
     }
     // The grace period is measured ONLY by the storage clock that stamped
@@ -1035,14 +1067,16 @@ export class SyncEngine {
         );
       }
       pinned = out.version;
-    } catch {
+    } catch (e) {
+      if (isUnauthorized(e)) throw e;
       return null; // the base moved under us — a later run re-judges everything
     }
     for (const row of eligible) {
       try {
         await this.bound().deleteFile(session.token, row.id, row.rev);
         report.reclaimed += 1;
-      } catch {
+      } catch (e) {
+        if (isUnauthorized(e)) throw e;
         // idempotent duty: a delete lost here is retried by a later run
       }
     }
@@ -1083,9 +1117,14 @@ class MergeContext {
   }
 }
 
+function isUnauthorized(error: unknown): boolean {
+  return error instanceof ApiFailureError && error.failure.kind === 'api' && error.failure.status === 401;
+}
+
 function emptyReport(outcome: RunOutcome): RunReport {
   return {
     outcome,
+    loginRequired: false,
     version: 0,
     uploaded: 0,
     pulled: 0,

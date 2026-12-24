@@ -4,6 +4,7 @@ import type { App, PluginManifest } from 'obsidian';
 import SelectiveSyncPlugin from '../src/main';
 import type { AuthSession } from '../src/auth';
 import { b64UrlEncode, deriveKeys, encryptBytes, fileAad, serializeEnvelope, sha256Hex } from '../src/crypto';
+import { COLD_START_REQUEST_TIMEOUT_MS } from '../src/http';
 import type { Transport } from '../src/http';
 import { encryptManifest } from '../src/manifest';
 import type { ManifestEntry } from '../src/manifest';
@@ -40,6 +41,7 @@ function makePlugin(responses: Array<Partial<import('../src/http').TransportResp
 /** The private seams the tests drive — the host's own call paths. */
 type Seams = {
   performHandshake(run: () => Promise<AuthSession>): Promise<void>;
+  authService(): import('../src/auth').OpaqueAuth;
   logout(): Promise<void>;
   testConnection(): Promise<void>;
   syncNow(): Promise<void>;
@@ -90,6 +92,33 @@ describe('sign-in lifecycle (main.ts, review P1)', () => {
     expect(atRest.session?.serverUrl).toBe(BASE); // the issuer binding rides the stored session (review P1)
     expect(atRest.keys?.blobKey).toMatch(/^[A-Za-z0-9+/]{43}=$/); // a real HKDF emit
     expect(Notice.messages).toContain('Logged in.');
+  });
+
+  it('uses a cold-start-sized watchdog for login and registration requests', async () => {
+    const { plugin } = makePlugin();
+    await plugin.onload();
+    const s = seams(plugin);
+    await s.store.setSettings({ serverUrl: BASE });
+
+    const service = s.authService() as unknown as { api: { timeoutMs: number } };
+    expect(service.api.timeoutMs).toBe(COLD_START_REQUEST_TIMEOUT_MS);
+    expect(service.api.timeoutMs).toBe(120_000);
+  });
+
+  it('a failed relogin keeps the existing live and persisted session', async () => {
+    const { plugin } = makePlugin();
+    await plugin.onload();
+    const s = seams(plugin);
+    await s.store.setSettings({ serverUrl: BASE, rememberKey: true });
+    await s.performHandshake(() => Promise.resolve(session('token-a')));
+    const before = await disk(plugin);
+
+    await s.performHandshake(() => Promise.reject(new Error('cold start failed')));
+
+    expect(s.session?.token).toBe('token-a');
+    expect(s.keys).not.toBeNull();
+    expect(await disk(plugin)).toEqual(before);
+    expect(Notice.messages.join(' ')).toContain('cold start failed');
   });
 
   it('a fresh install stores NOTHING at rest — the session is process memory only until the opt-in (§13.44)', async () => {
@@ -447,7 +476,7 @@ describe('triggers & surfaces (M5)', () => {
   });
 
   it('an automatic run that needs a decision still speaks (errors)', async () => {
-    const { plugin, stub, vault } = makePlugin([MANIFEST_V0, FILES_EMPTY, EPOCH_COMMIT]);
+    const { plugin, stub, vault } = makePlugin([MANIFEST_V0, FILES_EMPTY, EPOCH_COMMIT, FILES_EMPTY]);
     await plugin.onload();
     const s = seams(plugin);
     await loggedIn(s);
@@ -973,6 +1002,42 @@ describe('triggers & surfaces (M5)', () => {
     expect(host.statusBar).toBeNull();
     expect(plugin).toBeDefined();
     expect(vault).toBeDefined();
+  });
+  it('a 401 clears the dead session and stops automatic retries', async () => {
+    const { plugin, stub } = makePlugin([{ status: 401, text: '{"error":"unauthorized"}' }]);
+    await plugin.onload();
+    const s = seams(plugin);
+    await loggedIn(s);
+
+    await s.syncNow();
+
+    expect(s.session).toBeNull();
+    expect(s.keys).toBeNull();
+    expect(Notice.messages.join(' ')).toContain('Session expired or revoked');
+    expect((plugin as unknown as { statusBar: { text: string } }).statusBar.text).toBe(
+      'Selective Sync: login needed',
+    );
+
+    const requestsAfterFailure = stub.requests.length;
+    await vi.advanceTimersByTimeAsync(REMOTE_POLL_MS * 2);
+    await drain();
+    expect(stub.requests).toHaveLength(requestsAfterFailure);
+  });
+
+  it('a 401 during bootstrap inventory also requires login', async () => {
+    const { plugin } = makePlugin([
+      MANIFEST_V0,
+      { status: 401, text: '{"error":"unauthorized"}' },
+    ]);
+    await plugin.onload();
+    const s = seams(plugin);
+    await loggedIn(s);
+
+    await s.syncNow();
+
+    expect(s.session).toBeNull();
+    expect(s.keys).toBeNull();
+    expect(Notice.messages.join(' ')).toContain('Session expired or revoked');
   });
 });
 

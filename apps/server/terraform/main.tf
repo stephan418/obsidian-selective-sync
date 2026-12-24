@@ -45,7 +45,7 @@ check "registry_password_when_building" {
 # ----------------------------------------------------------------------------
 # Object Storage: the server's S3 backend. With STORAGE_BACKEND=s3 the
 # container filesystem stays ephemeral - the bucket holds the OPAQUE
-# credential pair, sessions.json, manifest.json and blobs/.
+# credential pair, sessions.json, login-limiter.json, manifest.json and blobs/.
 # ----------------------------------------------------------------------------
 
 resource "scaleway_object_bucket" "data" {
@@ -144,10 +144,12 @@ resource "scaleway_container" "server" {
   protocol               = "http1"
   https_connections_only = true
 
-  # The server is a single-writer process by design: the fleet-quota epoch,
-  # the manifest CAS lock and the login throttle are per-process state
-  # (apps/server/src/store.rs). One warm instance, never more.
-  min_scale = 1
+  # The server is a single-writer process by design: the fleet-quota epoch
+  # and manifest CAS lock are per-process state (apps/server/src/store.rs).
+  # Sessions and the login throttle use persistent CAS state. Never run more
+  # than one instance. The default min_scale=0 permits cold starts; set
+  # container_min_scale=1 for a warm instance.
+  min_scale = var.container_min_scale
   max_scale = 1
 
   cpu_limit          = var.container_cpu_milli
@@ -185,11 +187,13 @@ resource "scaleway_container" "server" {
   )
 
   # GET / answers 200 with a JSON identity document - the app's placeholder route.
+  # Allow six minutes for image pull + S3 initialization during a cold start;
+  # the app only answers this probe after AppState::init succeeds.
   liveness_probe {
     http {
       path = "/"
     }
-    failure_threshold = 3
+    failure_threshold = 12
     interval          = "30s"
     timeout           = "5s"
   }

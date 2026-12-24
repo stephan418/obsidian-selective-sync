@@ -6,6 +6,10 @@ use rocket::figment::Figment;
 const DEFAULT_HOST: IpAddr = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
 const DEFAULT_PORT: u16 = 8420;
 const DEFAULT_SESSION_TTL_DAYS: u64 = 30;
+/// Allow in-flight requests and their S3 writes to finish during a
+/// scale-down or replacement. The platform must still honor its own timeout.
+pub const SHUTDOWN_GRACE_SECS: u32 = 30;
+pub const SHUTDOWN_MERCY_SECS: u32 = 5;
 
 /// Raw-body cap on every authenticated-body PUT (the uniform rule of
 /// plan §3: register/finish, manifest, files). One env var for all of
@@ -111,6 +115,7 @@ impl Config {
             DEFAULT_SESSION_TTL_DAYS,
             "SESSION_TTL_DAYS",
         );
+        let _ = session_ttl_duration(session_ttl_days); // validate before serving
 
         let max_file_bytes =
             env_parse_or("MAX_FILE_BYTES", DEFAULT_MAX_FILE_BYTES, "MAX_FILE_BYTES");
@@ -133,6 +138,23 @@ impl Config {
             quota_bytes,
         }
     }
+
+    pub fn session_ttl(&self) -> std::time::Duration {
+        session_ttl_duration(self.session_ttl_days)
+    }
+}
+
+fn session_ttl_duration(days: u64) -> std::time::Duration {
+    assert!(days > 0, "SESSION_TTL_DAYS must be greater than zero");
+    let seconds = days
+        .checked_mul(24 * 60 * 60)
+        .unwrap_or_else(|| panic!("invalid SESSION_TTL_DAYS '{days}': seconds overflow"));
+    let ttl = std::time::Duration::from_secs(seconds);
+    assert!(
+        std::time::Instant::now().checked_add(ttl).is_some(),
+        "invalid SESSION_TTL_DAYS '{days}': expiry is out of range"
+    );
+    ttl
 }
 
 /// Build the launch figment for Rocket (host/port from `Config`; the
@@ -143,6 +165,8 @@ pub fn launch_figment(cfg: &Config) -> Figment {
     rocket::Config::figment()
         .merge(("address", cfg.host))
         .merge(("port", cfg.port))
+        .merge(("shutdown.grace", SHUTDOWN_GRACE_SECS))
+        .merge(("shutdown.mercy", SHUTDOWN_MERCY_SECS))
         .merge((
             rocket::Config::LIMITS,
             rocket::data::Limits::new().limit("string", rocket::data::ByteUnit::Byte(limit)),
@@ -183,4 +207,53 @@ fn env_parse_or<T: std::str::FromStr>(key: &str, default: T, label: &str) -> T {
 
 fn require_env(key: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| panic!("{key} is required when STORAGE_BACKEND=s3"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_grace_and_mercy_are_explicit() {
+        let cfg = Config {
+            host: "127.0.0.1".parse().expect("host"),
+            port: 8420,
+            storage: StorageConfig::Local {
+                data_dir: PathBuf::from("/tmp/selective-sync-config-test"),
+            },
+            username: "test".to_string(),
+            server_id: "http://127.0.0.1:8420".to_string(),
+            server_setup_b64: None,
+            session_ttl_days: DEFAULT_SESSION_TTL_DAYS,
+            registration_token: "test".to_string(),
+            handle_ttl: std::time::Duration::from_secs(60),
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            quota_bytes: DEFAULT_QUOTA_BYTES,
+        };
+
+        let figment = launch_figment(&cfg);
+        let rocket_config: rocket::Config = figment.extract().expect("rocket config");
+        assert_eq!(rocket_config.shutdown.grace, SHUTDOWN_GRACE_SECS);
+        assert_eq!(rocket_config.shutdown.mercy, SHUTDOWN_MERCY_SECS);
+    }
+
+    #[test]
+    fn session_ttl_conversion_is_checked() {
+        assert_eq!(
+            session_ttl_duration(DEFAULT_SESSION_TTL_DAYS),
+            std::time::Duration::from_secs(30 * 24 * 60 * 60)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "SESSION_TTL_DAYS must be greater than zero")]
+    fn zero_session_ttl_is_rejected() {
+        let _ = session_ttl_duration(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "SESSION_TTL_DAYS")]
+    fn overflowing_session_ttl_is_rejected() {
+        let _ = session_ttl_duration(u64::MAX);
+    }
 }

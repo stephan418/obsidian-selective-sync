@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use bytes::Bytes;
 use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::local::LocalFileSystem;
@@ -17,6 +19,7 @@ pub const KEY_SERVER_SETUP: &str = "server_setup.bin";
 pub const KEY_CREDENTIAL: &str = "credential.bin";
 #[allow(dead_code)]
 pub const KEY_SESSIONS: &str = "sessions.json";
+pub const KEY_LOGIN_LIMITER: &str = "login-limiter.json";
 pub const KEY_MANIFEST: &str = "manifest.json";
 
 /// Object key of one immutable blob revision: `blobs/<fileId>/<rev>`.
@@ -32,29 +35,78 @@ pub fn id_prefix(id: &str) -> String {
     format!("blobs/{id}")
 }
 
+/// Hex-encoding makes every object key a flat, traversal-safe lock filename.
+fn cas_lock_name(key: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(key.len() * 2);
+    for byte in key.bytes() {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    out
+}
+
 /// Env-selected backend. Exactly two, forever.
 enum Backend {
     Local(LocalFileSystem),
     S3(AmazonS3),
 }
 
+/// An OS-backed interprocess lock. The file remains in place, but the lock
+/// itself is released by the OS on drop or process crash, so it cannot go
+/// stale. Blocking acquisition runs on Tokio's blocking thread pool.
+struct LocalCasLock {
+    file: std::fs::File,
+}
+
+impl LocalCasLock {
+    async fn acquire(path: PathBuf) -> Result<Self, Error> {
+        let acquired = tokio::task::spawn_blocking(move || {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path)?;
+            file.lock()?;
+            Ok::<Self, std::io::Error>(Self { file })
+        })
+        .await;
+
+        match acquired {
+            Ok(Ok(lock)) => Ok(lock),
+            Ok(Err(error)) => Err(Error::Generic {
+                store: "local",
+                source: Box::new(error),
+            }),
+            Err(error) => Err(Error::Generic {
+                store: "local",
+                source: Box::new(error),
+            }),
+        }
+    }
+}
+
+impl Drop for LocalCasLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 pub struct Store {
     backend: Backend,
-    // Serializes the local backend's check-then-write CAS (LocalFileSystem
-    // rejects PutMode::Update with NotImplemented in 0.14.x, so put_update
-    // compares ETags and overwrites under this lock; the S3 arm uses native
-    // If-Match conditionals). Consumed by the manifest commit route.
-    #[allow(dead_code)]
+    /// Local CAS uses this per-process mutex plus an OS file lock per key;
+    /// S3 uses native If-Match conditionals instead.
     update_lock: tokio::sync::Mutex<()>,
+    local_lock_dir: Option<PathBuf>,
     // One epoch per fleet mutation (`blobs/*` put/delete, manifest
     // create/update): the routes acquire it across their whole
     // size-read -> quota-check -> write sequence, so concurrent accepted
     // writes - blob against blob, blob against manifest - each see the
     // previous ones' bytes and the `QUOTA_BYTES` budget cannot be
-    // overdrawn by a check-then-act race. Per-process: this server is a
-    // single-writer process by design (like sessions.json); a second
-    // server instance on the same backend would race every mutation, not
-    // just the quota.
+    // overdrawn by a check-then-act race. This quota epoch remains
+    // per-process: session/limiter CAS has native S3 or interprocess local
+    // protection, but a second writer can still race the fleet-size check.
+    // The deployment therefore keeps max_scale=1.
     fleet_lock: tokio::sync::Mutex<()>,
 }
 
@@ -69,9 +121,15 @@ impl Store {
                     store: "local",
                     source: Box::new(e),
                 })?;
+                let local_lock_dir = data_dir.join(".cas-locks");
+                std::fs::create_dir_all(&local_lock_dir).map_err(|e| Error::Generic {
+                    store: "local",
+                    source: Box::new(e),
+                })?;
                 Ok(Store {
                     backend: Backend::Local(LocalFileSystem::new_with_prefix(data_dir)?),
                     update_lock: tokio::sync::Mutex::default(),
+                    local_lock_dir: Some(local_lock_dir),
                     fleet_lock: tokio::sync::Mutex::default(),
                 })
             }
@@ -93,6 +151,7 @@ impl Store {
                 Ok(Store {
                     backend: Backend::S3(builder.build()?),
                     update_lock: tokio::sync::Mutex::default(),
+                    local_lock_dir: None,
                     fleet_lock: tokio::sync::Mutex::default(),
                 })
             }
@@ -215,8 +274,9 @@ impl Store {
     }
 
     /// Compare-and-swap put: succeeds only if the stored object still matches
-    /// `current`. `S3`: native `If-Match` conditional put. Local: lock-guarded
-    /// head-compare-overwrite (`LocalFileSystem` ships no conditional update).
+    /// `current`. `S3`: native `If-Match` conditional put. Local: process and
+    /// interprocess lock-guarded head-compare-overwrite (`LocalFileSystem`
+    /// ships no conditional update).
     pub async fn put_update(
         &self,
         key: &str,
@@ -236,6 +296,16 @@ impl Store {
             }
             Backend::Local(_) => {
                 let _guard = self.update_lock.lock().await;
+                let Some(lock_dir) = self.local_lock_dir.as_ref() else {
+                    return Err(Error::Generic {
+                        store: "local",
+                        source: Box::new(std::io::Error::other(
+                            "local CAS lock directory is missing",
+                        )),
+                    });
+                };
+                let _interprocess =
+                    LocalCasLock::acquire(lock_dir.join(cas_lock_name(key))).await?;
                 let now = self.head(&location).await?;
                 if now.e_tag != current.e_tag || now.version != current.version {
                     return Err(Error::Precondition {
@@ -436,6 +506,34 @@ mod tests {
         assert_eq!(
             store.get(KEY_MANIFEST).await.unwrap(),
             Bytes::from_static(b"v2 payload")
+        );
+    }
+
+    #[tokio::test]
+    async fn independent_local_stores_cannot_both_cas_the_same_etag() {
+        let dir = std::env::temp_dir().join(format!(
+            "selective-sync-store-{}-independent-cas",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = StorageConfig::Local { data_dir: dir };
+        let first = Store::init(&cfg).expect("first store");
+        let second = Store::init(&cfg).expect("second store");
+        first.put(KEY_MANIFEST, b"v1".as_slice()).await.unwrap();
+        let (_, stale) = first.get_with_meta(KEY_MANIFEST).await.unwrap();
+
+        let (a, b) = tokio::join!(
+            first.put_update(KEY_MANIFEST, &stale, b"first".as_slice()),
+            second.put_update(KEY_MANIFEST, &stale, b"second".as_slice())
+        );
+        let winner: &'static [u8] = match (a, b) {
+            (Ok(()), Err(Error::Precondition { .. })) => b"first",
+            (Err(Error::Precondition { .. }), Ok(())) => b"second",
+            (a, b) => panic!("exactly one CAS must win, got {a:?} and {b:?}"),
+        };
+        assert_eq!(
+            first.get(KEY_MANIFEST).await.unwrap(),
+            Bytes::from_static(winner)
         );
     }
 }

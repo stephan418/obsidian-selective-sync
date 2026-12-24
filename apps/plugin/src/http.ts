@@ -17,7 +17,15 @@ export interface TransportRequest {
   method: HttpMethod;
   headers: Record<string, string>;
   body?: string;
+  /** Hosts that support cancellation can use this; ApiClient also has a watchdog. */
+  timeoutMs?: number;
+  /** Aborted when the ApiClient watchdog fires; transports that can cancel should honor it. */
+  signal?: AbortSignal;
 }
+
+export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+/** Login can wait for an image pull and S3 initialization after scale-to-zero. */
+export const COLD_START_REQUEST_TIMEOUT_MS = 120_000;
 
 export interface TransportResponse {
   status: number;
@@ -34,6 +42,20 @@ export type Failure =
   | { kind: 'network'; message: string }
   | { kind: 'bad-address'; message: string }
   | { kind: 'transport-refused'; code: 'insecure-url' | 'redirected'; message: string };
+
+export interface RetryOptions {
+  /** Total attempts, including the initial request. */
+  maxAttempts?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  /** Injectable for deterministic backoff tests. */
+  sleep?: (milliseconds: number) => Promise<void>;
+}
+
+export interface ApiClientOptions extends RetryOptions {
+  /** Set to 0 to disable the watchdog; the default is 30 seconds. */
+  timeoutMs?: number;
+}
 
 function describeFailure(failure: Failure): string {
   switch (failure.kind) {
@@ -168,6 +190,8 @@ interface CallOptions {
   body?: unknown;
   /** Pre-encoded request body (blob envelopes are uploaded byte-exact; `rev` = sha256 of exactly these bytes). */
   rawBody?: string;
+  /** Auth/registration routes opt out; their own state machines own retries. */
+  retry?: boolean;
 }
 
 /** The envelope wire shape everywhere (plan §3): `{"iv": <b64>, "ct": <b64>}`. */
@@ -250,11 +274,24 @@ function malformedEnvelope(): ApiFailureError {
 }
 
 export class ApiClient {
+  private readonly maxAttempts: number;
+  private readonly baseDelayMs: number;
+  private readonly maxDelayMs: number;
+  private readonly sleep: (milliseconds: number) => Promise<void>;
+  private readonly timeoutMs: number;
+
   constructor(
     private readonly transport: Transport,
     private readonly baseUrl: string,
     private readonly logger: Logger = consoleLogger,
-  ) {}
+    options: ApiClientOptions = {},
+  ) {
+    this.maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? 3));
+    this.baseDelayMs = Math.max(0, options.baseDelayMs ?? 250);
+    this.maxDelayMs = Math.max(this.baseDelayMs, options.maxDelayMs ?? 30_000);
+    this.sleep = options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
+    this.timeoutMs = Math.max(0, options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
+  }
 
   /** Cheap session check (plan §3): `200 {"username"}` or a typed failure. */
   async whoami(token: string): Promise<string> {
@@ -266,13 +303,14 @@ export class ApiClient {
 
   /** Login message 1: KE1 → KE2 plus the one-shot handle for message 3. */
   async loginStart(ke1: string): Promise<{ response: string; handle: string }> {
-    return this.callJson('POST', '/api/auth/login', { body: { request: ke1 } });
+    return this.callJson('POST', '/api/auth/login', { body: { request: ke1 }, retry: false });
   }
 
   /** Login message 3: key confirmation → the session token. */
   async loginFinish(handle: string, ke3: string): Promise<{ token: string }> {
     return this.callJson('POST', '/api/auth/login/finish', {
       body: { handle, request: ke3 },
+      retry: false,
     });
   }
 
@@ -281,6 +319,7 @@ export class ApiClient {
     return this.callJson('POST', '/api/auth/register', {
       body: { request },
       extraHeaders: { 'X-Registration-Token': registrationToken },
+      retry: false,
     });
   }
 
@@ -289,6 +328,7 @@ export class ApiClient {
     await this.callText('POST', '/api/auth/register/finish', {
       body: { upload },
       extraHeaders: { 'X-Registration-Token': registrationToken },
+      retry: false,
     });
   }
 
@@ -400,6 +440,31 @@ export class ApiClient {
     return this.baseUrl.replace(/\/+$/, '') + path;
   }
 
+  private async requestWithTimeout(req: TransportRequest): Promise<TransportResponse> {
+    if (this.timeoutMs === 0) return this.transport.request(req);
+
+    const controller = new AbortController();
+    const forwardAbort = () => controller.abort();
+    if (req.signal?.aborted) controller.abort();
+    else req.signal?.addEventListener('abort', forwardAbort, { once: true });
+    const request = { ...req, signal: controller.signal };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        // Reject first so callers get the watchdog's useful error even when
+        // the transport's abort listener rejects synchronously as well.
+        reject(new Error(`request timed out after ${this.timeoutMs}ms`));
+        controller.abort();
+      }, this.timeoutMs);
+    });
+    try {
+      return await Promise.race([this.transport.request(request), timeout]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      req.signal?.removeEventListener('abort', forwardAbort);
+    }
+  }
+
   private async raw(method: HttpMethod, path: string, opts: CallOptions): Promise<TransportResponse> {
     // The P1 gate, on every request: secrets never leave the device toward
     // an insecure base URL, whatever the settings allowed to be typed.
@@ -424,11 +489,12 @@ export class ApiClient {
     this.logger.log('debug', `--> ${method} ${url}`);
     let res: TransportResponse;
     try {
-      res = await this.transport.request({
+      res = await this.requestWithTimeout({
         url,
         method,
         headers,
         body: opts.rawBody !== undefined ? opts.rawBody : opts.body === undefined ? undefined : JSON.stringify(opts.body),
+        timeoutMs: this.timeoutMs,
       });
     } catch (e) {
       this.logger.log('warn', `<-- ${method} ${url} transport error after ${Date.now() - startedAt} ms: ${e instanceof Error ? e.message : String(e)}`);
@@ -459,16 +525,48 @@ export class ApiClient {
   }
 
   private async callText(method: HttpMethod, path: string, opts: CallOptions): Promise<TransportResponse> {
-    const res = await this.raw(method, path, opts);
-    if (res.status < 200 || res.status >= 300) {
-      const failure = parseApiFailure(res);
-      if (failure.failure.kind === 'api') {
-        const retry = failure.failure.retryAfter !== undefined ? ` (retry after ${failure.failure.retryAfter}s)` : '';
-        this.logger.log('warn', `${method} ${path} failed: ${res.status} ${failure.failure.code}${retry}`);
+    const attempts = opts.retry === false ? 1 : this.maxAttempts;
+
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      try {
+        const res = await this.raw(method, path, opts);
+        if (res.status < 200 || res.status >= 300) {
+          const failure = parseApiFailure(res);
+          if (attempt + 1 < attempts && isRetryableFailure(failure.failure)) {
+            await this.sleep(this.retryDelay(failure.failure, attempt));
+            continue;
+          }
+          if (failure.failure.kind === 'api') {
+            const retry = failure.failure.retryAfter !== undefined ? ` (retry after ${failure.failure.retryAfter}s)` : '';
+            this.logger.log('warn', `${method} ${path} failed: ${res.status} ${failure.failure.code}${retry}`);
+          }
+          throw failure;
+        }
+        return res;
+      } catch (error) {
+        if (
+          error instanceof ApiFailureError &&
+          attempt + 1 < attempts &&
+          isRetryableFailure(error.failure)
+        ) {
+          await this.sleep(this.retryDelay(error.failure, attempt));
+          continue;
+        }
+        throw error;
       }
-      throw failure;
     }
-    return res;
+
+    throw new Error('retry loop exhausted without a result');
+  }
+
+  private retryDelay(failure: Failure, attempt: number): number {
+    const exponential = Math.min(this.maxDelayMs, this.baseDelayMs * 2 ** attempt);
+    if (failure.kind === 'api' && failure.retryAfter !== undefined) {
+      // The server's explicit throttle instruction wins over our local cap:
+      // shortening it can hammer a login bucket or a recovering service.
+      return Math.max(exponential, failure.retryAfter * 1000);
+    }
+    return exponential;
   }
 
   private async callJson<T>(method: HttpMethod, path: string, opts: CallOptions): Promise<T> {
@@ -476,6 +574,11 @@ export class ApiClient {
     if (!res.text) return {} as T;
     return JSON.parse(res.text) as T;
   }
+}
+
+function isRetryableFailure(failure: Failure): boolean {
+  if (failure.kind === 'network') return true;
+  return failure.kind === 'api' && (failure.status === 408 || failure.status === 429 || failure.status >= 500);
 }
 
 function parseApiFailure(res: TransportResponse): ApiFailureError {
@@ -488,12 +591,30 @@ function parseApiFailure(res: TransportResponse): ApiFailureError {
       // non-JSON error body — surfaces as the `unknown` code
     }
   }
-  const retryAfterRaw = headerValue(res.headers, 'Retry-After');
-  const retryAfter = retryAfterRaw === undefined ? undefined : Math.max(1, Number.parseInt(retryAfterRaw, 10) || 1);
+  const retryAfter = parseRetryAfter(headerValue(res.headers, 'Retry-After'));
   return new ApiFailureError({
     kind: 'api',
     status: res.status,
     code,
-    retryAfter: Number.isNaN(retryAfter as number) ? undefined : retryAfter,
+    retryAfter,
   });
+}
+
+/** Parse RFC 7231 delta-seconds or an HTTP-date; malformed values are ignored. */
+function parseRetryAfter(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const value = raw.trim();
+  if (/^\d+$/.test(value)) {
+    const seconds = Number(value);
+    return Number.isSafeInteger(seconds) ? seconds : undefined;
+  }
+  // Date.parse alone accepts non-HTTP strings such as "1.5" and "17junk".
+  // Restrict this branch to IMF-fixdate and round-trip it to reject invalid
+  // calendar dates rather than interpreting malformed delta-seconds as 2001.
+  if (!/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value)) {
+    return undefined;
+  }
+  const at = Date.parse(value);
+  if (!Number.isFinite(at) || new Date(at).toUTCString() !== value) return undefined;
+  return Math.max(0, Math.ceil((at - Date.now()) / 1000));
 }

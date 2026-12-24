@@ -3,6 +3,8 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
 
+use rocket::http::Status;
+
 use crate::auth::{self, Suite};
 use crate::config::Config;
 use crate::error::{ApiError, ApiResult};
@@ -29,8 +31,8 @@ pub struct AppState {
     /// Session tokens: mint/verify/slide/revoke with `sessions.json`
     /// persistence (whoami/logout use this via the bearer guard).
     pub sessions: Sessions,
-    /// Login rate limiting: every KE1 reserves a token from
-    /// one global GCRA bucket (governor); no failure bookkeeping.
+    /// Login rate limiting: every KE1 reserves a token from one
+    /// persistent global GCRA bucket; no failure bookkeeping.
     pub limiter: LoginLimiter,
     pub handle_ttl: Duration,
     /// Bootstrap secret for the registration routes (constant-time checked).
@@ -41,8 +43,72 @@ pub struct AppState {
     pub quota_bytes: usize,
 }
 
+const STARTUP_MAX_ATTEMPTS: u32 = 7;
+const STARTUP_RETRY_BASE_MS: u64 = 1_000;
+const STARTUP_RETRY_MAX_MS: u64 = 30_000;
+
+fn startup_retry_delay(attempt: u32) -> Duration {
+    // attempt is one-based: the first retry waits 1s, then 2s, 4s, …,
+    // capped at 30s. Seven attempts span about a minute of transient
+    // failure without exceeding the container's six-minute probe budget.
+    let exponent = attempt.saturating_sub(1).min(63);
+    let multiplier = 1u64.checked_shl(exponent).unwrap_or(u64::MAX);
+    Duration::from_millis(
+        STARTUP_RETRY_BASE_MS
+            .saturating_mul(multiplier)
+            .min(STARTUP_RETRY_MAX_MS),
+    )
+}
+
+async fn retry_startup<T, F, Fut>(operation: F) -> ApiResult<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ApiResult<T>>,
+{
+    retry_startup_with_sleep(operation, |delay| tokio::time::sleep(delay)).await
+}
+
+async fn retry_startup_with_sleep<T, F, Fut, S, SleepFut>(
+    mut operation: F,
+    mut sleep: S,
+) -> ApiResult<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ApiResult<T>>,
+    S: FnMut(Duration) -> SleepFut,
+    SleepFut: std::future::Future<Output = ()>,
+{
+    for attempt in 1..=STARTUP_MAX_ATTEMPTS {
+        match operation().await {
+            Ok(value) => return Ok(value),
+            Err(error)
+                if error.status == Status::InternalServerError
+                    && attempt < STARTUP_MAX_ATTEMPTS =>
+            {
+                let delay = startup_retry_delay(attempt);
+                eprintln!(
+                    "startup attempt {attempt} failed; retrying after {}ms: {}",
+                    delay.as_millis(),
+                    error.code
+                );
+                sleep(delay).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    unreachable!("the startup loop always returns")
+}
+
 impl AppState {
+    /// Retry transient initialization failures a bounded number of times.
+    /// With scale-to-zero, initialization happens on the first request after
+    /// idle, so an immediate panic would otherwise become a crash loop.
     pub async fn init(cfg: &Config) -> ApiResult<AppState> {
+        retry_startup(|| Self::init_once(cfg)).await
+    }
+
+    async fn init_once(cfg: &Config) -> ApiResult<AppState> {
         let store = std::sync::Arc::new(store::Store::init(&cfg.storage)?);
 
         store.verify_conditional_create().await.map_err(|e| {
@@ -60,9 +126,10 @@ impl AppState {
         let server_setup =
             auth::ensure_server_setup(&store, cfg.server_setup_b64.as_deref()).await?;
 
-        let session_ttl = Duration::from_secs(cfg.session_ttl_days * 24 * 3600);
+        let session_ttl = cfg.session_ttl();
 
         let sessions = Sessions::load(store.clone(), session_ttl).await?;
+        let limiter = LoginLimiter::new(store.clone());
 
         Ok(AppState {
             store,
@@ -72,7 +139,7 @@ impl AppState {
             server_setup,
             handshakes: Mutex::new(HashMap::new()),
             sessions,
-            limiter: LoginLimiter::new(),
+            limiter,
             handle_ttl: cfg.handle_ttl,
             registration_token: cfg.registration_token.clone(),
             max_file_bytes: cfg.max_file_bytes,
@@ -83,3 +150,59 @@ impl AppState {
 
 /// Max concurrent pending login handshakes (bounded size).
 pub const HANDLE_MAP_CAP: usize = 256;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[tokio::test]
+    async fn startup_retries_transient_internal_failures() {
+        let attempts = std::sync::Arc::new(AtomicU32::new(0));
+        let mut delays = Vec::new();
+        let result = retry_startup_with_sleep(
+            || {
+                let attempts = attempts.clone();
+                async move {
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    if attempt < 3 {
+                        Err(ApiError::internal("transient test failure"))
+                    } else {
+                        Ok(42)
+                    }
+                }
+            },
+            |delay| {
+                delays.push(delay);
+                std::future::ready(())
+            },
+        )
+        .await;
+
+        assert_eq!(result.expect("startup recovers"), 42);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(delays, vec![Duration::from_secs(1), Duration::from_secs(2)]);
+    }
+
+    #[test]
+    fn startup_backoff_is_exponential_and_capped() {
+        assert_eq!(startup_retry_delay(1), Duration::from_secs(1));
+        assert_eq!(startup_retry_delay(2), Duration::from_secs(2));
+        assert_eq!(startup_retry_delay(5), Duration::from_secs(16));
+        assert_eq!(startup_retry_delay(6), Duration::from_secs(30));
+        assert_eq!(startup_retry_delay(7), Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn startup_does_not_retry_permanent_api_errors() {
+        let attempts = AtomicU32::new(0);
+        let result = retry_startup(|| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async { Err::<(), _>(ApiError::bad_handle()) }
+        })
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+}
