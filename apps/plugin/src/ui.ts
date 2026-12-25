@@ -215,6 +215,7 @@ export class RegisterModal extends Modal {
       .setName('Enrollment token')
       .setDesc('The server operator configured SYNC_REGISTRATION_TOKEN.')
       .addText((text) => {
+        text.inputEl.type = 'password';
         text.onChange((value) => {
           this.registrationToken = value;
         });

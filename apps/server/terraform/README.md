@@ -218,6 +218,11 @@ stack deliberately creates neither.
   the absolute-time GCRA limiter assumes synchronized clocks. Avoid all login
   and sync traffic during a redeploy; use the maintenance window above and
   monitor bucket size.
+- **Login-throttle availability.** The login budget is deliberately global
+  and durable to resist distributed password guessing. Sustained unauthorized
+  traffic can therefore keep the owner throttled across restarts. Operator
+  recovery is to stop the server and remove only `login-limiter.json`; on
+  untrusted networks, prefer VPN/IP allowlisting or reverse-proxy rate limits.
 - **Idle polls affect savings.** An open plugin with a live session and
   auto-sync enabled polls about every five minutes, which can keep the
   container warm. The configured 30-second liveness probe is another possible

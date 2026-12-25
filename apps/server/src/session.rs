@@ -25,6 +25,10 @@ pub fn b64_decode(raw: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(raw).ok()
 }
 
+fn decode_token(token: &str) -> Option<[u8; TOKEN_BYTES]> {
+    b64_decode(token)?.try_into().ok()
+}
+
 pub fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -46,11 +50,12 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 ///
 /// Every operation re-reads the object and writes it with an `ETag`
 /// precondition. S3 supplies native conditionals; the local backend adds an
-/// OS file lock around compare-and-write. CAS retries therefore protect
-/// session transactions during a brief overlap, without making the app's
-/// per-process quota accounting multi-writer safe. The format is unchanged.
+/// OS file lock around compare-and-write. Optimistic CAS retries protect
+/// session transactions without holding a process-wide mutex across storage
+/// I/O. A semaphore bounds concurrent store calls; it is not a request-rate
+/// limiter. The on-disk format is unchanged.
 pub struct Sessions {
-    inner: tokio::sync::Mutex<()>,
+    io: tokio::sync::Semaphore,
     ttl: Duration,
     store: Arc<Store>,
 }
@@ -65,6 +70,7 @@ struct SessionSnapshot {
 }
 
 const MAX_SESSION_CAS_ATTEMPTS: usize = 16;
+const MAX_CONCURRENT_SESSION_STORE_CALLS: usize = 32;
 
 impl Sessions {
     /// Boot reads the object once to surface storage errors and apply the
@@ -76,7 +82,7 @@ impl Sessions {
             ));
         }
         let sessions = Sessions {
-            inner: tokio::sync::Mutex::new(()),
+            io: tokio::sync::Semaphore::new(MAX_CONCURRENT_SESSION_STORE_CALLS),
             ttl,
             store,
         };
@@ -110,11 +116,11 @@ impl Sessions {
     /// means an invalid/expired/revoked token; storage failures stay distinct
     /// so a transient S3 error is not reported as a logged-out session.
     pub async fn verify(&self, token: &str) -> ApiResult<bool> {
-        let Some(raw) = b64_decode(token) else {
+        let Some(raw) = decode_token(token) else {
             return Ok(false);
         };
 
-        let hash = hex_encode(&Sha256::digest(&raw));
+        let hash = hex_encode(&Sha256::digest(raw));
         let mut valid = false;
 
         self.mutate(|entries| {
@@ -149,11 +155,11 @@ impl Sessions {
     /// Revoke the presented token. The removal is persisted with CAS, so a
     /// stale instance cannot resurrect it by writing an older map afterwards.
     pub async fn revoke(&self, token: &str) -> ApiResult<()> {
-        let Some(raw) = b64_decode(token) else {
+        let Some(raw) = decode_token(token) else {
             return Err(ApiError::unauthorized());
         };
 
-        let hash = hex_encode(&Sha256::digest(&raw));
+        let hash = hex_encode(&Sha256::digest(raw));
         self.mutate(|entries| {
             entries.remove(&hash);
             // Always advance the ETag, even when this snapshot already
@@ -164,14 +170,24 @@ impl Sessions {
         .await
     }
 
+    /// Bound concurrent storage calls without serializing their round trips.
+    /// The permit covers only the individual read or write, not parsing,
+    /// the CAS retry loop, or the whole request transaction. Saturation fails
+    /// fast instead of building an unbounded backlog of billed store calls.
+    async fn with_io_permit<T>(
+        &self,
+        operation: impl std::future::Future<Output = T>,
+    ) -> ApiResult<T> {
+        let _permit = self.io.try_acquire().map_err(|_| ApiError::throttled(1))?;
+        Ok(operation.await)
+    }
+
     /// Run one read/modify/write transaction, retrying when another writer
     /// changes the object between our read and conditional write.
     async fn mutate<F>(&self, mut operation: F) -> ApiResult<()>
     where
         F: FnMut(&mut HashMap<String, Instant>) -> ApiResult<bool>,
     {
-        let _guard = self.inner.lock().await;
-
         for _ in 0..MAX_SESSION_CAS_ATTEMPTS {
             let snapshot = self.read_snapshot().await?;
             let mut entries = snapshot.entries.clone();
@@ -193,7 +209,10 @@ impl Sessions {
         let now_unix = unix_now();
         let now_instant = Instant::now();
 
-        match self.store.get_with_meta(store::KEY_SESSIONS).await {
+        let result = self
+            .with_io_permit(self.store.get_with_meta(store::KEY_SESSIONS))
+            .await?;
+        match result {
             Ok((bytes, meta)) => {
                 let warn_corrupt = || {
                     eprintln!(
@@ -253,14 +272,18 @@ impl Sessions {
         entries: &HashMap<String, Instant>,
     ) -> ApiResult<bool> {
         let payload = jsonify(entries, Instant::now(), unix_now())?;
-        let result = match &snapshot.meta {
-            Some(meta) => {
-                self.store
-                    .put_update(store::KEY_SESSIONS, meta, payload)
-                    .await
-            }
-            None => self.store.put_create(store::KEY_SESSIONS, payload).await,
-        };
+        let result = self
+            .with_io_permit(async move {
+                match &snapshot.meta {
+                    Some(meta) => {
+                        self.store
+                            .put_update(store::KEY_SESSIONS, meta, payload)
+                            .await
+                    }
+                    None => self.store.put_create(store::KEY_SESSIONS, payload).await,
+                }
+            })
+            .await?;
 
         match result {
             Ok(()) => Ok(true),
@@ -365,6 +388,9 @@ impl<'r> FromRequest<'r> for Authenticated {
                 );
                 unauthorized()
             }
+            Err(error) if error.status == Status::TooManyRequests => {
+                Outcome::Error((Status::TooManyRequests, error))
+            }
             Err(error) => Outcome::Error((Status::InternalServerError, error)),
         }
     }
@@ -402,6 +428,18 @@ pub async fn logout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_decoder_requires_exactly_32_bytes() {
+        for size in [0, 1, 31, 33, 64] {
+            let raw = vec![7u8; size];
+            assert!(decode_token(&b64_encode(&raw)).is_none());
+        }
+        assert!(decode_token("not base64").is_none());
+
+        let raw = [7u8; TOKEN_BYTES];
+        assert_eq!(decode_token(&b64_encode(&raw)), Some(raw));
+    }
 
     #[test]
     fn slide_only_below_half_ttl() {
@@ -597,6 +635,130 @@ mod tests {
             .await
             .expect("reload");
         assert!(!reborn.verify(&token).await.expect("reborn verify"));
+    }
+
+    #[tokio::test]
+    async fn storage_io_is_concurrent_bounded_and_fail_fast() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sessions = Arc::new(
+            Sessions::load(test_store("io-concurrency"), Duration::from_secs(3600))
+                .await
+                .expect("sessions"),
+        );
+        let active = Arc::new(AtomicUsize::new(0));
+        let maximum = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Semaphore::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut tasks = Vec::new();
+
+        for _ in 0..MAX_CONCURRENT_SESSION_STORE_CALLS {
+            let sessions = sessions.clone();
+            let active = active.clone();
+            let maximum = maximum.clone();
+            let started = started.clone();
+            let release = release.clone();
+            tasks.push(tokio::spawn(async move {
+                sessions
+                    .with_io_permit(async move {
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        maximum.fetch_max(now, Ordering::SeqCst);
+                        started.add_permits(1);
+                        release.acquire().await.expect("release permit").forget();
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    })
+                    .await
+            }));
+        }
+
+        let started_permit = tokio::time::timeout(
+            Duration::from_secs(2),
+            started.acquire_many(
+                u32::try_from(MAX_CONCURRENT_SESSION_STORE_CALLS)
+                    .expect("small concurrency constant"),
+            ),
+        )
+        .await
+        .expect("independent storage calls must not serialize behind one mutex")
+        .expect("started permits");
+        assert_eq!(
+            active.load(Ordering::SeqCst),
+            MAX_CONCURRENT_SESSION_STORE_CALLS
+        );
+        assert_eq!(
+            maximum.load(Ordering::SeqCst),
+            MAX_CONCURRENT_SESSION_STORE_CALLS
+        );
+        drop(started_permit);
+
+        let saturated =
+            tokio::time::timeout(Duration::from_secs(1), sessions.with_io_permit(async {}))
+                .await
+                .expect("saturation must not queue another storage operation");
+        let error = saturated.expect_err("saturation returns throttled");
+        assert_eq!(error.status, rocket::http::Status::TooManyRequests);
+        assert_eq!(error.code, "throttled");
+        assert_eq!(error.retry_after, Some(1));
+
+        release.add_permits(MAX_CONCURRENT_SESSION_STORE_CALLS);
+        for task in tasks {
+            task.await.expect("task join").expect("I/O operation");
+        }
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            maximum.load(Ordering::SeqCst),
+            MAX_CONCURRENT_SESSION_STORE_CALLS
+        );
+    }
+
+    #[tokio::test]
+    async fn saturated_guard_returns_json_throttled_with_retry_after() {
+        let dir = std::env::temp_dir().join(format!(
+            "selective-sync-sessions-{}-saturated-guard",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = crate::config::Config {
+            host: "127.0.0.1".parse().expect("host"),
+            port: 0,
+            storage: crate::config::StorageConfig::Local { data_dir: dir },
+            username: "alice".to_string(),
+            server_id: "http://127.0.0.1:8420".to_string(),
+            server_setup_b64: None,
+            session_ttl_days: 30,
+            registration_token: "test-registration-token".to_string(),
+            handle_ttl: Duration::from_secs(60),
+            max_file_bytes: crate::config::DEFAULT_MAX_FILE_BYTES,
+            quota_bytes: crate::config::DEFAULT_QUOTA_BYTES,
+        };
+        let rocket = crate::build_rocket(cfg).await;
+        let app = rocket.state::<AppState>().expect("managed app");
+        app.sessions
+            .io
+            .acquire_many(
+                u32::try_from(MAX_CONCURRENT_SESSION_STORE_CALLS).expect("small constant"),
+            )
+            .await
+            .expect("all I/O permits")
+            .forget();
+        let client = rocket::local::asynchronous::Client::tracked(rocket)
+            .await
+            .expect("client");
+        let token = b64_encode(&[1u8; TOKEN_BYTES]);
+
+        let response = client
+            .get("/api/whoami")
+            .header(rocket::http::Header::new(
+                "Authorization",
+                format!("Bearer {token}"),
+            ))
+            .dispatch()
+            .await;
+        assert_eq!(response.status(), rocket::http::Status::TooManyRequests);
+        assert_eq!(response.headers().get_one("Retry-After"), Some("1"));
+        let body = response.into_string().await.expect("response body");
+        let json: serde_json::Value = serde_json::from_str(&body).expect("JSON error body");
+        assert_eq!(json, serde_json::json!({ "error": "throttled" }));
     }
 
     #[tokio::test]

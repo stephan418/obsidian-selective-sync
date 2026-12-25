@@ -253,6 +253,15 @@ describe('RegisterModal (P2: the reviewed identity is the binding snapshot)', ()
     expect((modal as unknown as { usernameConfirm: string }).usernameConfirm).toBe('alice');
   });
 
+  it('masks both password fields and the enrollment token', () => {
+    openRegisterModal(vi.fn());
+
+    for (const name of ['Password', 'Confirm password', 'Enrollment token']) {
+      expect(row(name).texts[0].inputEl.type).toBe('password');
+    }
+    expect(row('Username').texts[0].inputEl.type).toBe('text');
+  });
+
   it('submits the confirmed identity + password + enrollment token', () => {
     const onSubmit = vi.fn();
     openRegisterModal(onSubmit);

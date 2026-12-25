@@ -61,8 +61,13 @@ password in any form. Endpoints (plan.md §3):
   guess locally after unblinding, so every KE1/KE2 exchange is one online
   guess, charged up front; failed or abandoned handshakes need no
   bookkeeping, and there is nothing to reset. The quota is an app constant
-  (`src/throttle.rs`), not env-tunable. Corrupt limiter state fails closed
-  rather than silently granting a fresh burst.
+    (`src/throttle.rs`), not env-tunable. Corrupt limiter state fails closed
+  rather than silently granting a fresh burst. The global durable bucket is a
+  deliberate defense against distributed password guessing, but sustained
+  unauthorized traffic can also keep the owner throttled across restarts. An
+  operator can stop the server and remove only `login-limiter.json` to reset
+  the budget deliberately; on untrusted networks, prefer VPN/IP allowlisting
+  or reverse-proxy rate limits to reduce this availability tradeoff.
 - `POST /api/auth/login/finish` -> `200 {"token"}` on KE3 verification,
   `401 {"error":"forbidden"}` on failure
 - `GET /api/whoami` -> `200 {"username"}` while the bearer token is valid
@@ -78,7 +83,12 @@ an ETag conditional write with bounded retries, so a stale replacement
 cannot overwrite a newer mint or resurrect a revoked token. A corrupt
 `sessions.json` starts empty with a warning (derived state; only the
 credential record is irreplaceable). Storage failures are reported separately
-from an invalid token rather than being treated as a logout.
+from an invalid token rather than being treated as a logout. Verification
+still fresh-reads the object so revocation remains immediate across
+replacements. Storage calls run concurrently up to a bounded limit of 32;
+saturation answers `429 throttled` with `Retry-After: 1` instead of queueing
+an unbounded backlog. Tokens must decode to exactly 32 bytes before any
+storage call. Sustained hostile traffic still warrants edge rate limiting.
 
 The single username is bound into the protocol, not carried on the wire: it
 serves as the OPAQUE credential identifier at registration and as the client

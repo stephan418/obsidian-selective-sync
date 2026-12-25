@@ -47,6 +47,7 @@ export interface RetryOptions {
   /** Total attempts, including the initial request. */
   maxAttempts?: number;
   baseDelayMs?: number;
+  /** Maximum automatic retry delay; longer server-directed waits are surfaced, not slept or shortened. */
   maxDelayMs?: number;
   /** Injectable for deterministic backoff tests. */
   sleep?: (milliseconds: number) => Promise<void>;
@@ -65,8 +66,10 @@ function describeFailure(failure: Failure): string {
       return `invalid file address: ${failure.message}`;
     case 'transport-refused':
       return `refused: ${failure.message}`;
-    case 'api':
-      return `api failure: ${failure.status} ${failure.code}`;
+    case 'api': {
+      const retry = failure.retryAfter === undefined ? '' : `; retry after ${failure.retryAfter}s`;
+      return `api failure: ${failure.status} ${failure.code}${retry}`;
+    }
   }
 }
 
@@ -528,43 +531,43 @@ export class ApiClient {
     const attempts = opts.retry === false ? 1 : this.maxAttempts;
 
     for (let attempt = 0; attempt < attempts; attempt++) {
+      let failure: ApiFailureError;
       try {
         const res = await this.raw(method, path, opts);
-        if (res.status < 200 || res.status >= 300) {
-          const failure = parseApiFailure(res);
-          if (attempt + 1 < attempts && isRetryableFailure(failure.failure)) {
-            await this.sleep(this.retryDelay(failure.failure, attempt));
-            continue;
-          }
-          if (failure.failure.kind === 'api') {
-            const retry = failure.failure.retryAfter !== undefined ? ` (retry after ${failure.failure.retryAfter}s)` : '';
-            this.logger.log('warn', `${method} ${path} failed: ${res.status} ${failure.failure.code}${retry}`);
-          }
-          throw failure;
-        }
-        return res;
+        if (res.status >= 200 && res.status < 300) return res;
+        failure = parseApiFailure(res);
       } catch (error) {
-        if (
-          error instanceof ApiFailureError &&
-          attempt + 1 < attempts &&
-          isRetryableFailure(error.failure)
-        ) {
-          await this.sleep(this.retryDelay(error.failure, attempt));
+        if (!(error instanceof ApiFailureError)) throw error;
+        failure = error;
+      }
+
+      if (attempt + 1 < attempts && isRetryableFailure(failure.failure)) {
+        const delay = this.retryDelay(failure.failure, attempt);
+        if (delay !== null) {
+          await this.sleep(delay);
           continue;
         }
-        throw error;
+        // The origin asked us to wait longer than this client will ever
+        // sleep automatically. Surface that instruction instead of either
+        // parking the plugin for weeks or retrying earlier than requested.
       }
+      if (failure.failure.kind === 'api') {
+        const retry = failure.failure.retryAfter !== undefined ? ` (retry after ${failure.failure.retryAfter}s)` : '';
+        this.logger.log('warn', `${method} ${path} failed: ${failure.failure.status} ${failure.failure.code}${retry}`);
+      }
+      throw failure;
     }
 
     throw new Error('retry loop exhausted without a result');
   }
 
-  private retryDelay(failure: Failure, attempt: number): number {
+  /** Null means the server-directed delay exceeds the automatic-wait cap. */
+  private retryDelay(failure: Failure, attempt: number): number | null {
     const exponential = Math.min(this.maxDelayMs, this.baseDelayMs * 2 ** attempt);
     if (failure.kind === 'api' && failure.retryAfter !== undefined) {
-      // The server's explicit throttle instruction wins over our local cap:
-      // shortening it can hammer a login bucket or a recovering service.
-      return Math.max(exponential, failure.retryAfter * 1000);
+      const serverDelay = failure.retryAfter * 1000;
+      if (!Number.isFinite(serverDelay) || serverDelay > this.maxDelayMs) return null;
+      return Math.max(exponential, serverDelay);
     }
     return exponential;
   }

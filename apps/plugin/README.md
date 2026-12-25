@@ -66,9 +66,10 @@ bounded limits:
 
 - Data requests get up to three total attempts for network errors, HTTP 408,
   429, and 5xx responses, with capped exponential backoff. A valid
-  `Retry-After` delta-seconds or HTTP-date value is honored without shortening
-  it to the local backoff cap; malformed values are ignored. A 30-second
-  watchdog prevents a stalled request from wedging the single-flight sync
+  `Retry-After` delta-seconds or HTTP-date value is honored up to the
+  automatic-retry cap (30 seconds by default). A longer server-directed wait
+  is returned as a visible error without sleeping or retrying early; malformed
+  values are ignored. A 30-second watchdog prevents a stalled request from wedging the single-flight sync
   engine. Desktop Node and `fetch` transports cancel the underlying request
   through an `AbortSignal` when the watchdog fires.
 - Login and registration use a 120-second watchdog for cold starts. Login

@@ -136,6 +136,7 @@ describe('ApiClient transport behavior', () => {
     const delays: number[] = [];
     const api = new ApiClient(stub, BASE, undefined, {
       baseDelayMs: 10,
+      maxDelayMs: 2000, // the boundary itself remains honored
       sleep: async (milliseconds) => { delays.push(milliseconds); },
     });
 
@@ -144,20 +145,41 @@ describe('ApiClient transport behavior', () => {
     expect(delays).toEqual([2000]);
   });
 
-  it('does not cap an explicit server Retry-After delay', async () => {
-    const stub = new StubTransport([
-      { status: 503, headers: { 'Retry-After': '120' }, text: '{"error":"unavailable"}' },
-      { status: 200, text: '{"username":"alice"}' },
-    ]);
-    const delays: number[] = [];
-    const api = new ApiClient(stub, BASE, undefined, {
-      baseDelayMs: 10,
-      maxDelayMs: 30_000,
-      sleep: async (milliseconds) => { delays.push(milliseconds); },
-    });
+  it('surfaces excessive server retry delays without sleeping or retrying early', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2025-01-01T00:00:00Z'));
+    try {
+      const cases = [
+        ['120', 120],
+        ['Wed, 01 Jan 2025 00:05:00 GMT', 300],
+      ] as const;
+      for (const [header, seconds] of cases) {
+        const stub = new StubTransport([
+          { status: 503, headers: { 'Retry-After': header }, text: '{"error":"unavailable"}' },
+          { status: 200, text: '{"username":"alice"}' },
+        ]);
+        const sleep = vi.fn();
+        const api = new ApiClient(stub, BASE, undefined, {
+          baseDelayMs: 10,
+          maxDelayMs: 30_000,
+          timeoutMs: 0,
+          sleep,
+        });
 
-    await expect(api.whoami('t')).resolves.toBe('alice');
-    expect(delays).toEqual([120_000]);
+        const error = await api.whoami('t').catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(ApiFailureError);
+        expect((error as ApiFailureError).failure).toMatchObject({
+          kind: 'api',
+          status: 503,
+          retryAfter: seconds,
+        });
+        expect((error as Error).message).toContain(`retry after ${seconds}s`);
+        expect(stub.requests).toHaveLength(1);
+        expect(sleep).not.toHaveBeenCalled();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('ignores malformed Retry-After values and parses HTTP-date values', async () => {

@@ -152,3 +152,10 @@ pub fn unauthorized_catcher() -> ApiError {
 pub fn forbidden_catcher() -> ApiError {
     ApiError::bad_registration_token()
 }
+
+/// Session-storage saturation uses a fixed short retry because the permit is
+/// released as soon as the active read or write completes.
+#[rocket::catch(429)]
+pub fn throttled_catcher() -> ApiError {
+    ApiError::throttled(1)
+}
