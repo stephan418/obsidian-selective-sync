@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
 
+use object_store::Error as StoreError;
 use rocket::http::Status;
 
 use crate::auth::{self, Suite};
@@ -46,11 +47,15 @@ pub struct AppState {
 const STARTUP_MAX_ATTEMPTS: u32 = 7;
 const STARTUP_RETRY_BASE_MS: u64 = 1_000;
 const STARTUP_RETRY_MAX_MS: u64 = 30_000;
+/// Hard bound over every attempt and wait together. The storage client
+/// retries internally for up to three minutes per call, so the attempt count
+/// alone bounds nothing. Must stay below the startup probe's six minutes.
+const STARTUP_DEADLINE: Duration = Duration::from_secs(4 * 60);
 
 fn startup_retry_delay(attempt: u32) -> Duration {
     // attempt is one-based: the first retry waits 1s, then 2s, 4s, …,
-    // capped at 30s. Seven attempts span about a minute of transient
-    // failure without exceeding the container's six-minute probe budget.
+    // capped at 30s: about a minute of waiting in total, on top of the
+    // attempts themselves. STARTUP_DEADLINE bounds the sum.
     let exponent = attempt.saturating_sub(1).min(63);
     let multiplier = 1u64.checked_shl(exponent).unwrap_or(u64::MAX);
     Duration::from_millis(
@@ -65,7 +70,25 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = ApiResult<T>>,
 {
-    retry_startup_with_sleep(operation, |delay| tokio::time::sleep(delay)).await
+    with_startup_deadline(
+        STARTUP_DEADLINE,
+        retry_startup_with_sleep(operation, |delay| tokio::time::sleep(delay)),
+    )
+    .await
+}
+
+async fn with_startup_deadline<T>(
+    deadline: Duration,
+    startup: impl std::future::Future<Output = ApiResult<T>>,
+) -> ApiResult<T> {
+    tokio::time::timeout(deadline, startup)
+        .await
+        .unwrap_or_else(|_| {
+            Err(ApiError::internal(&format!(
+                "startup did not finish within {}s",
+                deadline.as_secs()
+            )))
+        })
 }
 
 async fn retry_startup_with_sleep<T, F, Fut, S, SleepFut>(
@@ -83,6 +106,7 @@ where
             Ok(value) => return Ok(value),
             Err(error)
                 if error.status == Status::InternalServerError
+                    && error.code != "misconfigured"
                     && attempt < STARTUP_MAX_ATTEMPTS =>
             {
                 let delay = startup_retry_delay(attempt);
@@ -112,9 +136,14 @@ impl AppState {
         let store = std::sync::Arc::new(store::Store::init(&cfg.storage)?);
 
         store.verify_conditional_create().await.map_err(|e| {
-            ApiError::internal(&format!(
-                "storage failed the conditional-create self-test: {e}"
-            ))
+            let detail = format!("storage failed the conditional-create self-test: {e}");
+            match e {
+                // Rejected credentials or a missing bucket: retrying is futile.
+                StoreError::PermissionDenied { .. }
+                | StoreError::Unauthenticated { .. }
+                | StoreError::NotFound { .. } => ApiError::misconfigured(&detail),
+                _ => ApiError::internal(&detail),
+            }
         })?;
 
         if cfg.server_setup_b64.is_none() {
@@ -204,5 +233,27 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn startup_does_not_retry_misconfiguration() {
+        let attempts = AtomicU32::new(0);
+        let result = retry_startup(|| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async { Err::<(), _>(ApiError::misconfigured("bad credentials")) }
+        })
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn startup_deadline_bounds_a_hanging_attempt() {
+        let hang = std::future::pending::<ApiResult<()>>();
+        let error = with_startup_deadline(Duration::from_millis(20), hang)
+            .await
+            .expect_err("a hanging startup must fail");
+        assert_eq!(error.code, "internal");
     }
 }

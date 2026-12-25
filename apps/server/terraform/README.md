@@ -202,8 +202,9 @@ stack deliberately creates neither.
   set it to `1` to keep a warm instance. The first request after idle pays
   image-pull and S3 initialization latency. Startup retries transient
   failures up to seven times with exponential backoff capped at 30 seconds,
-  shutdown has 30 seconds of grace plus 5 seconds of mercy, and the liveness
-  probe allows six minutes. Sessions and the login limiter persist with
+  shutdown has 30 seconds of grace plus 5 seconds of mercy, and the startup
+  probe allows six minutes; the liveness probe then declares a hung
+  server failed after about 90 seconds. Sessions and the login limiter persist with
   conditional writes; OPAQUE handles remain ephemeral and the plugin restarts
   a lost handshake a bounded number of times.
 - **Rollout requires version consistency.** Do not run old and new server

@@ -1024,6 +1024,76 @@ describe('triggers & surfaces (M5)', () => {
     expect(stub.requests).toHaveLength(requestsAfterFailure);
   });
 
+  /** A plugin whose `old` token answers 401 only once released. */
+  async function staleRun() {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const bearers: string[] = [];
+    const transport: Transport = {
+      async request(req) {
+        bearers.push(req.headers.Authorization);
+        if (req.headers.Authorization === 'Bearer old') {
+          await gate;
+          return { status: 401, headers: {}, text: '{"error":"unauthorized"}' };
+        }
+        return { status: 404, headers: {}, text: '{"error":"not-found"}' };
+      },
+    };
+    const app = { vault: new MockVault(), workspace: new Workspace() } as unknown as App;
+    const plugin = new SelectiveSyncPlugin(app, {} as unknown as PluginManifest, transport);
+    await plugin.onload();
+    const s = seams(plugin);
+    await loggedIn(s, 'old');
+    await s.store.setSettings({ rememberKey: true });
+    const run = s.syncNow();
+    await vi.waitFor(() => expect(bearers).toEqual(['Bearer old']));
+    return { plugin, s, run, release, bearers };
+  }
+
+  it('a late 401 for the old token leaves a fresh login alone, live and at rest', async () => {
+    const { plugin, s, run, release } = await staleRun();
+    await s.performHandshake(() => Promise.resolve(session('new')));
+
+    release();
+    await run;
+
+    expect(s.session?.token).toBe('new');
+    expect(s.keys).not.toBeNull();
+    expect((await disk(plugin)).session?.token).toBe('new');
+    expect(Notice.messages.join(' ')).not.toContain('Session expired or revoked');
+  });
+
+  it('a sync queued with the fresh token still runs after the old token fails', async () => {
+    const { s, run, release, bearers } = await staleRun();
+    await s.performHandshake(() => Promise.resolve(session('new')));
+    const queued = s.syncNow();
+
+    release();
+    await Promise.all([run, queued]);
+
+    expect(bearers).toContain('Bearer new');
+    expect(s.session?.token).toBe('new');
+  });
+
+  it('a 401 does not cancel a login that is still in flight', async () => {
+    const { s, run, release } = await staleRun();
+    let finish!: (value: AuthSession) => void;
+    const login = s.performHandshake(() => new Promise<AuthSession>((resolve) => {
+      finish = resolve;
+    }));
+
+    release();
+    await run;
+    expect(s.session).toBeNull();
+    finish(session('new'));
+    await login;
+
+    expect(s.session?.token).toBe('new');
+    expect(Notice.messages).toContain('Logged in.');
+  });
+
   it('a 401 during bootstrap inventory also requires login', async () => {
     const { plugin } = makePlugin([
       MANIFEST_V0,

@@ -507,6 +507,34 @@ describe('the §7 run (single device against the CAS server)', () => {
     expect(secondReport.loginRequired).toBe(true);
   });
 
+  it('single-flight: an old token\'s 401 does not cancel a follow-up holding a fresh token', async () => {
+    const r = await rig();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const originalGet = r.server.getManifest.bind(r.server);
+    const tokens: string[] = [];
+    r.server.getManifest = async (token: string) => {
+      tokens.push(token);
+      if (token === 'stale') {
+        await gate;
+        throw new ApiFailureError({ kind: 'api', status: 401, code: 'unauthorized' });
+      }
+      return originalGet(r.session.token);
+    };
+
+    const first = r.engine.run({ ...r.session, token: 'stale' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const second = r.engine.run({ ...r.session, token: 'fresh' });
+    release();
+    const [firstReport, secondReport] = await Promise.all([first, second]);
+
+    expect(firstReport.loginRequired).toBe(true);
+    expect(secondReport.loginRequired).toBe(false);
+    expect(tokens[1]).toBe('fresh');
+  });
+
   it('single-flight: a queued caller receives its follow-up auth failure', async () => {
     const r = await rig();
     let release!: () => void;

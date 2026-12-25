@@ -103,6 +103,13 @@ impl ApiError {
         }
     }
 
+    /// Startup only: a failure that needs operator action, so the startup
+    /// loop must not retry it.
+    pub fn misconfigured(detail: &str) -> ApiError {
+        eprintln!("configuration error: {detail}");
+        ApiError::simple(Status::InternalServerError, "misconfigured")
+    }
+
     pub fn internal(detail: &str) -> ApiError {
         eprintln!("internal error: {detail}");
         ApiError::simple(Status::InternalServerError, "internal")

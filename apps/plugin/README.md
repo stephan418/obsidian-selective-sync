@@ -70,7 +70,9 @@ bounded limits:
   automatic-retry cap (30 seconds by default). A longer server-directed wait
   is returned as a visible error without sleeping or retrying early; malformed
   values are ignored. A 30-second watchdog prevents a stalled request from wedging the single-flight sync
-  engine. Desktop Node and `fetch` transports cancel the underlying request
+  engine. Blob transfers get extra time on top, budgeted at 128 KiB/s: uploads
+  by their actual size, downloads for a 25 MiB file. Desktop also drops a
+  connection after 30 seconds without any progress. Desktop Node and `fetch` transports cancel the underlying request
   through an `AbortSignal` when the watchdog fires.
 - Login and registration use a 120-second watchdog for cold starts. Login
   restarts the **whole** OPAQUE handshake from KE1 after a lost `bad-handle`

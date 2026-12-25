@@ -156,3 +156,16 @@ run "invalid_min_scale_is_rejected" {
 
   expect_failures = [var.container_min_scale]
 }
+
+run "startup_budget_does_not_slow_hang_detection" {
+  command = plan
+
+  assert {
+    condition = alltrue([
+      scaleway_container.server.startup_probe[0].failure_threshold == 36,
+      scaleway_container.server.startup_probe[0].interval == "10s",
+      scaleway_container.server.liveness_probe[0].failure_threshold == 3,
+    ])
+    error_message = "The cold-start budget belongs to the startup probe; liveness must stay tight."
+  }
+}

@@ -40,13 +40,15 @@ pub async fn ensure_server_setup(
 ) -> ApiResult<opaque_ke::ServerSetup<Suite>> {
     if let Some(raw) = override_b64 {
         let bytes = b64_decode(raw)?;
-        return opaque_ke::ServerSetup::<Suite>::deserialize(&bytes)
-            .map_err(|e| ApiError::internal(&format!("invalid SYNC_OPAQUE_SERVER_SETUP: {e}")));
+        return opaque_ke::ServerSetup::<Suite>::deserialize(&bytes).map_err(|e| {
+            ApiError::misconfigured(&format!("invalid SYNC_OPAQUE_SERVER_SETUP: {e}"))
+        });
     }
 
     match store.get(store::KEY_SERVER_SETUP).await {
-        Ok(bytes) => opaque_ke::ServerSetup::<Suite>::deserialize(&bytes)
-            .map_err(|e| ApiError::internal(&format!("stored server_setup.bin is corrupt: {e}"))),
+        Ok(bytes) => opaque_ke::ServerSetup::<Suite>::deserialize(&bytes).map_err(|e| {
+            ApiError::misconfigured(&format!("stored server_setup.bin is corrupt: {e}"))
+        }),
 
         Err(object_store::Error::NotFound { .. }) => {
             let setup = opaque_ke::ServerSetup::<Suite>::new(&mut rand::rngs::OsRng);
@@ -63,7 +65,7 @@ pub async fn ensure_server_setup(
                 Err(object_store::Error::AlreadyExists { .. }) => {
                     let bytes = store.get(store::KEY_SERVER_SETUP).await?;
                     opaque_ke::ServerSetup::<Suite>::deserialize(&bytes).map_err(|e| {
-                        ApiError::internal(&format!("stored server_setup.bin is corrupt: {e}"))
+                        ApiError::misconfigured(&format!("stored server_setup.bin is corrupt: {e}"))
                     })
                 }
 

@@ -17,7 +17,7 @@ export interface TransportRequest {
   method: HttpMethod;
   headers: Record<string, string>;
   body?: string;
-  /** Hosts that support cancellation can use this; ApiClient also has a watchdog. */
+  /** Inactivity limit for hosts that can observe socket progress; ApiClient's watchdog bounds the whole request. */
   timeoutMs?: number;
   /** Aborted when the ApiClient watchdog fires; transports that can cancel should honor it. */
   signal?: AbortSignal;
@@ -26,6 +26,14 @@ export interface TransportRequest {
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 /** Login can wait for an image pull and S3 initialization after scale-to-zero. */
 export const COLD_START_REQUEST_TIMEOUT_MS = 120_000;
+
+/**
+ * The slowest link a blob transfer is budgeted for (about 1 Mbps). The
+ * watchdog cannot see progress, so its deadline grows with the bytes moved.
+ */
+export const MIN_TRANSFER_BYTES_PER_SEC = 128 * 1024;
+/** Download sizes are unknown up front: budget for the server's default MAX_FILE_BYTES. */
+export const MAX_DOWNLOAD_BUDGET_BYTES = 25 * 1024 * 1024;
 
 export interface TransportResponse {
   status: number;
@@ -54,7 +62,7 @@ export interface RetryOptions {
 }
 
 export interface ApiClientOptions extends RetryOptions {
-  /** Set to 0 to disable the watchdog; the default is 30 seconds. */
+  /** Watchdog base, extended by the transfer budget of blob bodies. 0 disables it; the default is 30 seconds. */
   timeoutMs?: number;
 }
 
@@ -195,6 +203,8 @@ interface CallOptions {
   rawBody?: string;
   /** Auth/registration routes opt out; their own state machines own retries. */
   retry?: boolean;
+  /** Response bytes to budget transfer time for, on top of the request body. */
+  downloadBudgetBytes?: number;
 }
 
 /** The envelope wire shape everywhere (plan §3): `{"iv": <b64>, "ct": <b64>}`. */
@@ -377,7 +387,10 @@ export class ApiClient {
   /** Download one revision — the exact stored bytes (the download's sha256 IS the rev; verify at the call site). */
   async getFile(token: string, id: string, rev: string): Promise<string> {
     this.requireFileAddress(id, rev);
-    const res = await this.callText('GET', `/api/files/${id}/${rev}`, { bearer: token });
+    const res = await this.callText('GET', `/api/files/${id}/${rev}`, {
+      bearer: token,
+      downloadBudgetBytes: MAX_DOWNLOAD_BUDGET_BYTES,
+    });
     return res.text;
   }
 
@@ -443,8 +456,12 @@ export class ApiClient {
     return this.baseUrl.replace(/\/+$/, '') + path;
   }
 
-  private async requestWithTimeout(req: TransportRequest): Promise<TransportResponse> {
+  private async requestWithTimeout(req: TransportRequest, downloadBudgetBytes: number): Promise<TransportResponse> {
     if (this.timeoutMs === 0) return this.transport.request(req);
+
+    // Bodies are JSON around base64 (ASCII), so length is the byte count.
+    const transferBytes = (req.body?.length ?? 0) + downloadBudgetBytes;
+    const deadlineMs = this.timeoutMs + Math.ceil((transferBytes / MIN_TRANSFER_BYTES_PER_SEC) * 1000);
 
     const controller = new AbortController();
     const forwardAbort = () => controller.abort();
@@ -456,9 +473,9 @@ export class ApiClient {
       timer = setTimeout(() => {
         // Reject first so callers get the watchdog's useful error even when
         // the transport's abort listener rejects synchronously as well.
-        reject(new Error(`request timed out after ${this.timeoutMs}ms`));
+        reject(new Error(`request timed out after ${deadlineMs}ms`));
         controller.abort();
-      }, this.timeoutMs);
+      }, deadlineMs);
     });
     try {
       return await Promise.race([this.transport.request(request), timeout]);
@@ -498,7 +515,7 @@ export class ApiClient {
         headers,
         body: opts.rawBody !== undefined ? opts.rawBody : opts.body === undefined ? undefined : JSON.stringify(opts.body),
         timeoutMs: this.timeoutMs,
-      });
+      }, opts.downloadBudgetBytes ?? 0);
     } catch (e) {
       this.logger.log('warn', `<-- ${method} ${url} transport error after ${Date.now() - startedAt} ms: ${e instanceof Error ? e.message : String(e)}`);
       // §13.43: an in-transport refusal keeps its typed shape — the

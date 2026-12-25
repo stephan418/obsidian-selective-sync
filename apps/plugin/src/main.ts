@@ -510,19 +510,29 @@ export default class SelectiveSyncPlugin extends Plugin {
     // in with. §13.39 pins the same launch's HISTORY slice: the run
     // lives inside `historyFor(issuer)`, so a snapshot decided on another
     // server never adjudicates against this one's manifest.
+    const token = this.session.token;
     const report: RunReport = await this.engine.run(
-      { token: this.session.token, keys: this.keys },
+      { token, keys: this.keys },
       new ApiClient(this.transport, issuer, this.logger),
       this.store.historyFor(issuer),
     );
     if (report.loginRequired) {
+      if (this.session?.token !== token) {
+        // The 401 condemns the token this run was pinned to, not whatever
+        // session is live now: a login (or logout) landed mid-run.
+        if (source === 'manual' && this.session !== null) {
+          new Notice('That sync was still using your previous session — sync again.', 10_000);
+        }
+        return;
+      }
       // Do not leave a dead bearer token firing every five minutes. The
       // password is deliberately not persisted, so recovery is an explicit
-      // user login rather than an automatic credential prompt loop.
-      this.authEpoch += 1;
+      // user login rather than an automatic credential prompt loop. The
+      // auth epoch stays put: a login already in flight must still land.
       this.session = null;
       this.keys = null;
       await this.store.clearSession();
+      if (this.session !== null) return; // a login landed during the save
       this.setSyncStatus('login needed');
       new Notice('Session expired or revoked — log in again.', 10_000);
       return;

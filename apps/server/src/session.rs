@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use rand::RngCore;
@@ -53,7 +53,8 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 /// OS file lock around compare-and-write. Optimistic CAS retries protect
 /// session transactions without holding a process-wide mutex across storage
 /// I/O. A semaphore bounds concurrent store calls; it is not a request-rate
-/// limiter. The on-disk format is unchanged.
+/// limiter. Expiries stay absolute Unix seconds end to end, exactly as stored,
+/// so rewriting the map never alters an entry it did not mean to touch.
 pub struct Sessions {
     io: tokio::sync::Semaphore,
     ttl: Duration,
@@ -61,7 +62,7 @@ pub struct Sessions {
 }
 
 struct SessionSnapshot {
-    entries: HashMap<String, Instant>,
+    entries: HashMap<String, u64>,
     meta: Option<object_store::ObjectMeta>,
     /// Expired or corrupt entries were filtered while reading. Even an
     /// operation that otherwise changes nothing must CAS-write this cleanup
@@ -76,7 +77,7 @@ impl Sessions {
     /// Boot reads the object once to surface storage errors and apply the
     /// same corrupt-file policy as before. Operations always refresh it.
     pub async fn load(store: Arc<Store>, ttl: Duration) -> ApiResult<Sessions> {
-        if ttl.is_zero() || Instant::now().checked_add(ttl).is_none() {
+        if ttl.as_secs() == 0 || expiry_after(unix_now(), ttl).is_none() {
             return Err(ApiError::internal(
                 "session TTL must be positive and representable",
             ));
@@ -100,9 +101,8 @@ impl Sessions {
         let hash = hex_encode(&Sha256::digest(raw));
 
         self.mutate(|entries| {
-            let expiry = Instant::now().checked_add(self.ttl).ok_or_else(|| {
-                ApiError::internal("session expiry exceeds the monotonic clock range")
-            })?;
+            let expiry = expiry_after(unix_now(), self.ttl)
+                .ok_or_else(|| ApiError::internal("session expiry exceeds the clock range"))?;
             entries.insert(hash.clone(), expiry);
             Ok(true)
         })
@@ -126,7 +126,7 @@ impl Sessions {
         self.mutate(|entries| {
             // A CAS retry recomputes both time and validity from the newest
             // snapshot; a stale paused renewal must never set valid=true.
-            let now = Instant::now();
+            let now = unix_now();
             valid = false;
             let Some(&expiry) = entries.get(&hash) else {
                 return Ok(false);
@@ -139,9 +139,8 @@ impl Sessions {
 
             valid = true;
             if should_slide(now, expiry, self.ttl) {
-                let renewed = now.checked_add(self.ttl).ok_or_else(|| {
-                    ApiError::internal("session expiry exceeds the monotonic clock range")
-                })?;
+                let renewed = expiry_after(now, self.ttl)
+                    .ok_or_else(|| ApiError::internal("session expiry exceeds the clock range"))?;
                 entries.insert(hash.clone(), renewed);
                 return Ok(true);
             }
@@ -186,7 +185,7 @@ impl Sessions {
     /// changes the object between our read and conditional write.
     async fn mutate<F>(&self, mut operation: F) -> ApiResult<()>
     where
-        F: FnMut(&mut HashMap<String, Instant>) -> ApiResult<bool>,
+        F: FnMut(&mut HashMap<String, u64>) -> ApiResult<bool>,
     {
         for _ in 0..MAX_SESSION_CAS_ATTEMPTS {
             let snapshot = self.read_snapshot().await?;
@@ -206,8 +205,7 @@ impl Sessions {
     }
 
     async fn read_snapshot(&self) -> ApiResult<SessionSnapshot> {
-        let now_unix = unix_now();
-        let now_instant = Instant::now();
+        let now = unix_now();
 
         let result = self
             .with_io_permit(self.store.get_with_meta(store::KEY_SESSIONS))
@@ -234,19 +232,18 @@ impl Sessions {
                 let mut entries = HashMap::new();
                 let mut needs_write = false;
                 for (hash, secs) in parsed {
-                    match from_unix_secs(secs, now_unix, now_instant) {
-                        StoredExpiry::Live(expiry) => {
-                            entries.insert(hash, expiry);
-                        }
-                        StoredExpiry::Expired => needs_write = true,
-                        StoredExpiry::Corrupt => {
-                            warn_corrupt();
-                            return Ok(SessionSnapshot {
-                                entries: HashMap::new(),
-                                meta: Some(meta),
-                                needs_write: true,
-                            });
-                        }
+                    if secs > MAX_EXPIRY_UNIX_SECS {
+                        warn_corrupt();
+                        return Ok(SessionSnapshot {
+                            entries: HashMap::new(),
+                            meta: Some(meta),
+                            needs_write: true,
+                        });
+                    }
+                    if secs > now {
+                        entries.insert(hash, secs);
+                    } else {
+                        needs_write = true;
                     }
                 }
                 Ok(SessionSnapshot {
@@ -269,9 +266,9 @@ impl Sessions {
     async fn write_snapshot(
         &self,
         snapshot: &SessionSnapshot,
-        entries: &HashMap<String, Instant>,
+        entries: &HashMap<String, u64>,
     ) -> ApiResult<bool> {
-        let payload = jsonify(entries, Instant::now(), unix_now())?;
+        let payload = jsonify(entries, unix_now())?;
         let result = self
             .with_io_permit(async move {
                 match &snapshot.meta {
@@ -296,9 +293,19 @@ impl Sessions {
     }
 }
 
+/// Any stored expiry beyond this (the signed 64-bit time range) cannot have
+/// been written by this server: the file is corrupt.
+const MAX_EXPIRY_UNIX_SECS: u64 = i64::MAX.unsigned_abs();
+
+/// `now + ttl` in Unix seconds, or `None` when out of range.
+fn expiry_after(now: u64, ttl: Duration) -> Option<u64> {
+    now.checked_add(ttl.as_secs())
+        .filter(|expiry| *expiry <= MAX_EXPIRY_UNIX_SECS)
+}
+
 /// The sliding-renewal rule: renew once less than half the TTL remains.
-fn should_slide(now: Instant, expiry: Instant, ttl: Duration) -> bool {
-    expiry.duration_since(now) < Duration::from_secs(ttl.as_secs() / 2)
+fn should_slide(now: u64, expiry: u64, ttl: Duration) -> bool {
+    expiry.saturating_sub(now) < ttl.as_secs() / 2
 }
 
 fn unix_now() -> u64 {
@@ -308,43 +315,15 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
-enum StoredExpiry {
-    Live(Instant),
-    Expired,
-    Corrupt,
-}
+/// Serialize the live entries verbatim; expired ones are dropped.
+fn jsonify(map: &HashMap<String, u64>, now: u64) -> ApiResult<Vec<u8>> {
+    let live: HashMap<&String, u64> = map
+        .iter()
+        .filter(|(_, expiry)| **expiry > now)
+        .map(|(hash, expiry)| (hash, *expiry))
+        .collect();
 
-fn from_unix_secs(secs: u64, now_unix: u64, now_instant: Instant) -> StoredExpiry {
-    if secs <= now_unix {
-        return StoredExpiry::Expired;
-    }
-    match now_instant.checked_add(Duration::from_secs(secs - now_unix)) {
-        Some(expiry) => StoredExpiry::Live(expiry),
-        None => StoredExpiry::Corrupt,
-    }
-}
-
-fn to_unix_secs(expiry: Instant, now_instant: Instant, now_unix: u64) -> Option<u64> {
-    let remaining = expiry.saturating_duration_since(now_instant);
-    now_unix.checked_add(remaining.as_secs())
-}
-
-fn jsonify(
-    map: &HashMap<String, Instant>,
-    now_instant: Instant,
-    now_unix: u64,
-) -> ApiResult<Vec<u8>> {
-    let mut on_disk = HashMap::new();
-    for (hash, expiry) in map {
-        if *expiry <= now_instant {
-            continue;
-        }
-        let secs = to_unix_secs(*expiry, now_instant, now_unix)
-            .ok_or_else(|| ApiError::internal("session expiry exceeds the Unix clock range"))?;
-        on_disk.insert(hash.clone(), secs);
-    }
-
-    serde_json::to_vec(&on_disk)
+    serde_json::to_vec(&live)
         .map_err(|e| ApiError::internal(&format!("session serialization failed: {e}")))
 }
 
@@ -443,12 +422,12 @@ mod tests {
 
     #[test]
     fn slide_only_below_half_ttl() {
-        let now = Instant::now();
+        let now = 1_000;
         let ttl = Duration::from_secs(100);
 
-        assert!(should_slide(now, now + Duration::from_secs(49), ttl));
-        assert!(!should_slide(now, now + Duration::from_secs(50), ttl));
-        assert!(!should_slide(now, now + Duration::from_secs(51), ttl));
+        assert!(should_slide(now, now + 49, ttl));
+        assert!(!should_slide(now, now + 50, ttl));
+        assert!(!should_slide(now, now + 51, ttl));
     }
 
     fn test_store(label: &str) -> Arc<Store> {
@@ -792,7 +771,7 @@ mod tests {
         // This is the snapshot a paused verify/renewal would hold.
         let stale = first.read_snapshot().await.expect("stale snapshot");
         let mut renewed = stale.entries.clone();
-        renewed.insert(hash, Instant::now() + Duration::from_secs(3600));
+        renewed.insert(hash, unix_now() + 3600);
 
         // Let the original entry expire without changing its object/ETag.
         tokio::time::sleep(Duration::from_millis(1_100)).await;
@@ -847,8 +826,38 @@ mod tests {
 
     #[test]
     fn unix_expiry_addition_is_checked() {
-        let now = Instant::now();
-        let expiry = now + Duration::from_secs(1);
-        assert_eq!(to_unix_secs(expiry, now, u64::MAX), None);
+        let ttl = Duration::from_secs(1);
+        assert_eq!(expiry_after(100, ttl), Some(101));
+        assert_eq!(expiry_after(MAX_EXPIRY_UNIX_SECS, ttl), None);
+        assert_eq!(expiry_after(u64::MAX, ttl), None);
+    }
+
+    #[tokio::test]
+    async fn unrelated_writes_leave_other_expiries_untouched() {
+        let store = test_store("stable-expiry");
+        let hash = hex_encode(&Sha256::digest([5u8; TOKEN_BYTES]));
+        let expiry = unix_now() + 3000;
+        store
+            .put(
+                store::KEY_SESSIONS,
+                serde_json::to_vec(&serde_json::json!({ hash.clone(): expiry }))
+                    .expect("fixture json"),
+            )
+            .await
+            .expect("write fixture");
+        let sessions = Sessions::load(store.clone(), Duration::from_secs(3600))
+            .await
+            .expect("load");
+
+        for _ in 0..20 {
+            sessions
+                .revoke(&b64_encode(&[6u8; TOKEN_BYTES]))
+                .await
+                .expect("unrelated write");
+        }
+
+        let raw = store.get(store::KEY_SESSIONS).await.expect("read sessions");
+        let persisted: HashMap<String, u64> = serde_json::from_slice(&raw).expect("session json");
+        assert_eq!(persisted.get(&hash), Some(&expiry));
     }
 }

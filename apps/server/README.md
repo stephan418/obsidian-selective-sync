@@ -265,8 +265,10 @@ The Scaleway deployment defaults to `container_min_scale = 0` while keeping
 pull and initialization latency. Startup retries transient internal failures
 up to seven attempts with exponential backoff (1, 2, 4, 8, 16, then 30
 seconds, capped), and Rocket allows 30 seconds of shutdown grace plus 5
-seconds of mercy for in-flight writes. The liveness probe allows six minutes
-for initialization.
+seconds of mercy for in-flight writes. Startup as a whole
+gives up after four minutes, inside the startup probe's six, and errors that
+need an operator (rejected credentials, missing bucket, invalid server setup)
+fail at once. The liveness probe declares a hung server failed after about 90 seconds.
 
 `sessions.json` and `login-limiter.json` survive restarts in the configured
 store. Their transactions use native S3 conditionals; the local backend uses

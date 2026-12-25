@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { ApiFailureError, ApiClient, headerValue, serverUrlProblem, validateServerUrl } from '../src/http';
+import { ApiFailureError, ApiClient, MIN_TRANSFER_BYTES_PER_SEC, headerValue, serverUrlProblem, validateServerUrl } from '../src/http';
 import { TransportRedirectedError } from '../src/http';
 import type { Logger, LogLevel } from '../src/log';
 import { FetchTransport, StubTransport } from './fixtures';
@@ -250,6 +250,37 @@ describe('ApiClient transport behavior', () => {
       await expect(pending).resolves.toBe('alice');
       expect(calls).toBe(2);
       expect(signals[0].aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('budgets transfer time for blobs beyond the base watchdog, but still bounds them', async () => {
+    vi.useFakeTimers();
+    try {
+      let durationMs = 0;
+      const transport: Transport = {
+        request: () =>
+          new Promise((resolve) => {
+            setTimeout(() => resolve({ status: 200, headers: {}, text: 'blob' }), durationMs);
+          }),
+      };
+      const api = new ApiClient(transport, BASE, undefined, { timeoutMs: 1000, maxAttempts: 1 });
+      const id = 'a'.repeat(64);
+      const rev = 'b'.repeat(64);
+      const body = 'x'.repeat(4 * MIN_TRANSFER_BYTES_PER_SEC); // 4 s of budget on top of the base 1 s
+
+      durationMs = 4_500;
+      const upload = api.putFile('t', id, rev, body);
+      const download = api.getFile('t', id, rev);
+      await vi.advanceTimersByTimeAsync(durationMs);
+      await expect(upload).resolves.toBeUndefined();
+      await expect(download).resolves.toBe('blob');
+
+      durationMs = 60_000;
+      const stalled = expect(api.putFile('t', id, rev, body)).rejects.toThrow('timed out after 5000ms');
+      await vi.advanceTimersByTimeAsync(5_000);
+      await stalled;
     } finally {
       vi.useRealTimers();
     }

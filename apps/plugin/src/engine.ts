@@ -219,9 +219,12 @@ export class SyncEngine {
     this.activeHistory = null;
     const waiters = this.waiters;
     this.waiters = [];
-    if (report.loginRequired) {
+    const supersededByFreshLogin = this.pending !== null && this.pending.session.token !== session.token;
+    if (report.loginRequired && !supersededByFreshLogin) {
       // Do not launch a queued follow-up with the credential that just failed.
-      // Every queued caller still learns about the auth failure.
+      // Every queued caller still learns about the auth failure. A follow-up
+      // pinned to a different token (a login landed mid-run) still launches:
+      // this run's 401 says nothing about that credential.
       this.dirty = false;
       this.pending = null;
       for (const resolve of waiters) resolve(report);

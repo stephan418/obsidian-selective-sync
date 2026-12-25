@@ -187,13 +187,24 @@ resource "scaleway_container" "server" {
   )
 
   # GET / answers 200 with a JSON identity document - the app's placeholder route.
-  # Allow six minutes for image pull + S3 initialization during a cold start;
-  # the app only answers this probe after AppState::init succeeds.
+  # Startup gets six minutes for S3 initialization during a cold start: the
+  # app only answers after AppState::init succeeds, which gives up by itself
+  # after four (STARTUP_DEADLINE in src/state.rs).
+  startup_probe {
+    http {
+      path = "/"
+    }
+    failure_threshold = 36
+    interval          = "10s"
+    timeout           = "5s"
+  }
+
+  # Once started, a hung server is declared failed after about 90 seconds.
   liveness_probe {
     http {
       path = "/"
     }
-    failure_threshold = 12
+    failure_threshold = 3
     interval          = "30s"
     timeout           = "5s"
   }
