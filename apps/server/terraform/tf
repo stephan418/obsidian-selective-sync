@@ -1,0 +1,20 @@
+#!/bin/sh
+# terraform wrapper: resolves the TF_VAR_* secrets referenced in terraform.env
+# from Proton Pass via pass-cli, then runs terraform with your arguments.
+#
+# One-time setup: install pass-cli, create the scoped read-only Homelab-vault
+# access token in the macOS keychain, add pass-login to ~/.zshrc
+# (see the homelab runbook, "Set up Proton Pass").
+#
+# Daily use, from the repo root:
+#   pass-login
+#   apps/server/terraform/tf plan -var sync_username='...' \
+#     -var sync_server_id="$(apps/server/terraform/tf output -raw public_endpoint)"
+#   apps/server/terraform/tf apply ...        # same -var flags as the plan
+#   pass-cli logout
+#
+# Non-secret inputs (sync_username, sync_server_id, container_min_scale, ...)
+# stay plain -var flags; only the three sensitive TF_VAR_* come from Proton Pass.
+set -e
+cd "$(dirname "$0")"
+exec pass-cli run --env-file terraform.env -- terraform "$@"
