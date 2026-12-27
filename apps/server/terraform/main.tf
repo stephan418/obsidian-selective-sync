@@ -238,7 +238,7 @@ resource "scaleway_cockpit_alert_manager" "main" {
   preconfigured_alert_ids = [
     for a in data.scaleway_cockpit_preconfigured_alert.containers.alerts :
     a.preconfigured_rule_id
-    if contains(lower(a.product_name), "container") || contains(lower(a.product_family), "container")
+    if strcontains(lower(a.product_name), "container") || strcontains(lower(a.product_family), "container")
   ]
 
   dynamic "contact_points" {
@@ -256,5 +256,15 @@ resource "scaleway_cockpit_token" "reader" {
   scopes {
     query_metrics = true
     query_logs    = true
+    query_traces  = false
+    # Keep the token read-only (README: "a read-only token for querying
+    # metrics/logs"). The plan showed write_logs/write_metrics defaulting
+    # to true although unset here - pin every scope explicitly.
+    write_logs           = false
+    write_metrics        = false
+    write_traces         = false
+    setup_alerts         = false
+    setup_logs_rules     = false
+    setup_metrics_rules  = false
   }
 }
