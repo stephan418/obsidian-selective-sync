@@ -67,6 +67,10 @@ resource "scaleway_iam_api_key" "storage" {
   application_id     = scaleway_iam_application.storage.id
   default_project_id = scaleway_account_project.main.id
   description        = "S3 credentials for the ${var.name_prefix} server"
+  # Pin the current key's expiry: Scaleway's one-year default otherwise
+  # forces a replacement on every plan. Renew by changing this date before
+  # expiry, in a quiet window; an expired key cuts off server bucket access.
+  expires_at = "2027-12-28T22:34:26Z"
 }
 
 resource "scaleway_iam_policy" "storage" {
