@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { ApiFailureError, ApiClient, headerValue, serverUrlProblem, validateServerUrl } from '../src/http';
+import { ApiFailureError, ApiClient, MIN_TRANSFER_BYTES_PER_SEC, headerValue, serverUrlProblem, validateServerUrl } from '../src/http';
 import { TransportRedirectedError } from '../src/http';
 import type { Logger, LogLevel } from '../src/log';
 import { FetchTransport, StubTransport } from './fixtures';
+import type { Transport } from '../src/http';
 
 // The wire rules (plan §3): bearer on data routes, the enrollment-token
 // header on registration, JSON bodies everywhere, `{"error": <code>}`
@@ -89,7 +90,7 @@ describe('ApiClient transport behavior', () => {
 
   it('classifies a non-JSON error body as the unknown code', async () => {
     const stub = new StubTransport([{ status: 502, text: '<html>bad gateway</html>' }]);
-    const api = new ApiClient(stub, BASE);
+    const api = new ApiClient(stub, BASE, undefined, { maxAttempts: 1 });
 
     const err = await api.whoami('t').catch((e: unknown) => e);
     expect((err as ApiFailureError).failure).toEqual({
@@ -106,6 +107,183 @@ describe('ApiClient transport behavior', () => {
 
     const err = await api.whoami('t').catch((e: unknown) => e);
     expect((err as ApiFailureError).failure).toMatchObject({ kind: 'network' });
+  });
+  it('retries a transient network failure with bounded backoff', async () => {
+    let calls = 0;
+    const transport: Transport = {
+      async request() {
+        calls += 1;
+        if (calls === 1) throw new Error('cold start');
+        return { status: 200, headers: {}, text: '{"username":"alice"}' };
+      },
+    };
+    const delays: number[] = [];
+    const api = new ApiClient(transport, BASE, undefined, {
+      baseDelayMs: 100,
+      sleep: async (milliseconds) => { delays.push(milliseconds); },
+    });
+
+    await expect(api.whoami('t')).resolves.toBe('alice');
+    expect(calls).toBe(2);
+    expect(delays).toEqual([100]);
+  });
+
+  it('honors Retry-After when retrying a transient API response', async () => {
+    const stub = new StubTransport([
+      { status: 503, headers: { 'Retry-After': '2' }, text: '{"error":"unavailable"}' },
+      { status: 200, text: '{"username":"alice"}' },
+    ]);
+    const delays: number[] = [];
+    const api = new ApiClient(stub, BASE, undefined, {
+      baseDelayMs: 10,
+      maxDelayMs: 2000, // the boundary itself remains honored
+      sleep: async (milliseconds) => { delays.push(milliseconds); },
+    });
+
+    await expect(api.whoami('t')).resolves.toBe('alice');
+    expect(stub.requests).toHaveLength(2);
+    expect(delays).toEqual([2000]);
+  });
+
+  it('surfaces excessive server retry delays without sleeping or retrying early', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2025-01-01T00:00:00Z'));
+    try {
+      const cases = [
+        ['120', 120],
+        ['Wed, 01 Jan 2025 00:05:00 GMT', 300],
+      ] as const;
+      for (const [header, seconds] of cases) {
+        const stub = new StubTransport([
+          { status: 503, headers: { 'Retry-After': header }, text: '{"error":"unavailable"}' },
+          { status: 200, text: '{"username":"alice"}' },
+        ]);
+        const sleep = vi.fn();
+        const api = new ApiClient(stub, BASE, undefined, {
+          baseDelayMs: 10,
+          maxDelayMs: 30_000,
+          timeoutMs: 0,
+          sleep,
+        });
+
+        const error = await api.whoami('t').catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(ApiFailureError);
+        expect((error as ApiFailureError).failure).toMatchObject({
+          kind: 'api',
+          status: 503,
+          retryAfter: seconds,
+        });
+        expect((error as Error).message).toContain(`retry after ${seconds}s`);
+        expect(stub.requests).toHaveLength(1);
+        expect(sleep).not.toHaveBeenCalled();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ignores malformed Retry-After values and parses HTTP-date values', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2025-01-01T00:00:00Z'));
+    try {
+      for (const value of ['not-a-date', '1.5', '-1', '17junk']) {
+        const malformed = new StubTransport([
+          { status: 503, headers: { 'Retry-After': value }, text: '{"error":"unavailable"}' },
+        ]);
+        const malformedError = await new ApiClient(malformed, BASE, undefined, {
+          maxAttempts: 1,
+          timeoutMs: 0,
+        }).whoami('t').catch((e: unknown) => e);
+        expect((malformedError as ApiFailureError).failure).toMatchObject({ retryAfter: undefined });
+      }
+
+      const dated = new StubTransport([
+        {
+          status: 503,
+          headers: { 'Retry-After': 'Wed, 01 Jan 2025 00:02:00 GMT' },
+          text: '{"error":"unavailable"}',
+        },
+      ]);
+      const datedError = await new ApiClient(dated, BASE, undefined, {
+        maxAttempts: 1,
+        timeoutMs: 0,
+      }).whoami('t').catch((e: unknown) => e);
+      expect((datedError as ApiFailureError).failure).toMatchObject({ retryAfter: 120 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not retry an unauthorized response', async () => {
+    const stub = new StubTransport([{ status: 401, text: '{"error":"unauthorized"}' }]);
+    const sleep = vi.fn();
+    const api = new ApiClient(stub, BASE, undefined, { sleep });
+
+    await expect(api.whoami('dead')).rejects.toMatchObject({ failure: { status: 401 } });
+    expect(stub.requests).toHaveLength(1);
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it('times out a stalled request and retries it', async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const signals: AbortSignal[] = [];
+      const transport: Transport = {
+        request(req) {
+          calls += 1;
+          if (req.signal) signals.push(req.signal);
+          if (calls === 1) return new Promise(() => {});
+          return Promise.resolve({ status: 200, headers: {}, text: '{"username":"alice"}' });
+        },
+      };
+      const api = new ApiClient(transport, BASE, undefined, {
+        timeoutMs: 1000,
+        maxAttempts: 2,
+        baseDelayMs: 0,
+        sleep: async () => {},
+      });
+
+      const pending = api.whoami('t');
+      await vi.advanceTimersByTimeAsync(0); // let the watchdog register deterministically
+      await vi.advanceTimersByTimeAsync(1000);
+      await expect(pending).resolves.toBe('alice');
+      expect(calls).toBe(2);
+      expect(signals[0].aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('budgets transfer time for blobs beyond the base watchdog, but still bounds them', async () => {
+    vi.useFakeTimers();
+    try {
+      let durationMs = 0;
+      const transport: Transport = {
+        request: () =>
+          new Promise((resolve) => {
+            setTimeout(() => resolve({ status: 200, headers: {}, text: 'blob' }), durationMs);
+          }),
+      };
+      const api = new ApiClient(transport, BASE, undefined, { timeoutMs: 1000, maxAttempts: 1 });
+      const id = 'a'.repeat(64);
+      const rev = 'b'.repeat(64);
+      const body = 'x'.repeat(4 * MIN_TRANSFER_BYTES_PER_SEC); // 4 s of budget on top of the base 1 s
+
+      durationMs = 4_500;
+      const upload = api.putFile('t', id, rev, body);
+      const download = api.getFile('t', id, rev);
+      await vi.advanceTimersByTimeAsync(durationMs);
+      await expect(upload).resolves.toBeUndefined();
+      await expect(download).resolves.toBe('blob');
+
+      durationMs = 60_000;
+      const stalled = expect(api.putFile('t', id, rev, body)).rejects.toThrow('timed out after 5000ms');
+      await vi.advanceTimersByTimeAsync(5_000);
+      await stalled;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

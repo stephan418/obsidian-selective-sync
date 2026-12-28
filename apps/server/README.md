@@ -1,12 +1,11 @@
 # selective-sync-server
 
-Single-user sync server for the Selective Obsidian Sync project. This is the
-M0 skeleton plus the storage layer: Rocket is wired up, config comes from the
-environment, the `object_store`-backed storage layer (local data dir or any
-S3-compatible endpoint) is initialized at boot, and one placeholder route
-answers at `GET /` (reporting the active storage backend). See
-[`plan.md`](./plan.md) for the full design; endpoint implementation follows
-its milestones (M1+).
+Single-user sync server for the Selective Obsidian Sync project. Rocket serves
+OPAQUE registration/login, persistent bearer sessions, encrypted manifest and
+blob routes, and a `GET /` identity probe. Configuration comes from the
+environment; the `object_store`-backed storage layer (local data dir or any
+S3-compatible endpoint) is initialized at boot. See [`plan.md`](./plan.md)
+for the full design.
 
 ## Development
 
@@ -27,7 +26,7 @@ startup, and `SYNC_USERNAME` is required):
 | `SYNC_REGISTRATION_TOKEN` | — (required; constant-time bootstrap secret for the two registration routes, sent as the `X-Registration-Token` header — used only until the credential record exists, rotatable freely) |
 | `SYNC_SERVER_ID` | `http://{HOST}:{PORT}` (changing it forces re-registration) |
 | `SYNC_OPAQUE_SERVER_SETUP` | generated once into the data dir (base64 override for managed setups — preferred: feed this from a secret manager rather than co-locating the OPRF seed with the credential in one bucket; both together allow offline password guessing — see "Backups") |
-| `SESSION_TTL_DAYS` | `30` |
+| `SESSION_TTL_DAYS` | `30` (must be positive and small enough that second conversion and expiry arithmetic cannot overflow) |
 | `MAX_FILE_BYTES` | `26214400` (25 MB; raw-body cap on every authenticated-body PUT - register/finish, manifest, files - and Rocket's data limit, set to `MAX_FILE_BYTES` + 8 KiB slack) |
 | `QUOTA_BYTES` | `1073741824` (1 GiB; fleet total of `blobs/` + manifest an accepted write must not push over) |
 | `HOST` | `0.0.0.0` |
@@ -55,12 +54,20 @@ password in any form. Endpoints (plan.md §3):
 - `POST /api/auth/login` -> `200 {"response", "handle"}` (`403 not-registered`
   before enrollment; **`429 throttled` + `Retry-After` when the budget is
   spent**). Every call reserves a token from one global GCRA bucket
-  (`governor`: burst 5, then a sustained one token per 30s) *before any work
-  happens* - the reserve model. In OPAQUE the client checks each guess
-  locally after unblinding, so every KE1/KE2 exchange is one online guess,
-  charged up front; failed or abandoned handshakes need no bookkeeping,
-  and there is nothing to reset. The quota is an app constant
-  (`src/throttle.rs`), not env-tunable.
+  (burst 5, then a sustained one token per 30s) *before any work happens* -
+  the reserve model. The bucket is persisted as `login-limiter.json` and
+  updated with conditional-write retries, so a cold start or overlapping
+  replacement does not reset the budget. In OPAQUE the client checks each
+  guess locally after unblinding, so every KE1/KE2 exchange is one online
+  guess, charged up front; failed or abandoned handshakes need no
+  bookkeeping, and there is nothing to reset. The quota is an app constant
+    (`src/throttle.rs`), not env-tunable. Corrupt limiter state fails closed
+  rather than silently granting a fresh burst. The global durable bucket is a
+  deliberate defense against distributed password guessing, but sustained
+  unauthorized traffic can also keep the owner throttled across restarts. An
+  operator can stop the server and remove only `login-limiter.json` to reset
+  the budget deliberately; on untrusted networks, prefer VPN/IP allowlisting
+  or reverse-proxy rate limits to reduce this availability tradeoff.
 - `POST /api/auth/login/finish` -> `200 {"token"}` on KE3 verification,
   `401 {"error":"forbidden"}` on failure
 - `GET /api/whoami` -> `200 {"username"}` while the bearer token is valid
@@ -71,8 +78,17 @@ password in any form. Endpoints (plan.md §3):
 Sessions are hashed at rest (`SHA-256(token)` hex keys, expiry), persisted
 in `sessions.json` in the data directory, reloaded at boot (expired entries
 dropped), slid on use when less than half the `SESSION_TTL_DAYS` remains,
-and revocable per token. A corrupt `sessions.json` starts empty with a
-warning (derived state; only the credential record is irreplaceable).
+and revocable per token. Every mutation re-reads the latest object and uses
+an ETag conditional write with bounded retries, so a stale replacement
+cannot overwrite a newer mint or resurrect a revoked token. A corrupt
+`sessions.json` starts empty with a warning (derived state; only the
+credential record is irreplaceable). Storage failures are reported separately
+from an invalid token rather than being treated as a logout. Verification
+still fresh-reads the object so revocation remains immediate across
+replacements. Storage calls run concurrently up to a bounded limit of 32;
+saturation answers `429 throttled` with `Retry-After: 1` instead of queueing
+an unbounded backlog. Tokens must decode to exactly 32 bytes before any
+storage call. Sustained hostile traffic still warrants edge rate limiting.
 
 The single username is bound into the protocol, not carried on the wire: it
 serves as the OPAQUE credential identifier at registration and as the client
@@ -242,6 +258,33 @@ token-gated, but there is exactly one seat.
   filesystem stays ephemeral and the bucket holds everything; with
   `local`, mount a volume at `/data`.
 
+### Cold starts and restarts
+
+The Scaleway deployment defaults to `container_min_scale = 0` while keeping
+`max_scale = 1`. The first request after an idle period therefore pays image
+pull and initialization latency. Startup retries transient internal failures
+up to seven attempts with exponential backoff (1, 2, 4, 8, 16, then 30
+seconds, capped), and Rocket allows 30 seconds of shutdown grace plus 5
+seconds of mercy for in-flight writes. Startup as a whole
+gives up after four minutes, inside the startup probe's six, and errors that
+need an operator (rejected credentials, missing bucket, invalid server setup)
+fail at once. The liveness probe declares a hung server failed after about 90 seconds.
+
+`sessions.json` and `login-limiter.json` survive restarts in the configured
+store. Their transactions use native S3 conditionals; the local backend uses
+reusable OS file locks under `.cas-locks` (operational files, not backup
+data). This does **not** make fleet-quota accounting multi-writer safe, so
+`max_scale = 1` remains a correctness constraint. The persistent GCRA limiter
+also assumes synchronized wall clocks; keep login traffic on one instance
+during replacement rather than relying on clock skew between hosts.
+
+OPAQUE login handles remain intentionally ephemeral: if a replacement lands
+between KE1 and KE3, the server returns `bad-handle` and the plugin restarts
+the whole handshake a bounded number of times. Do not run old and new server
+versions together during a rolling upgrade: older versions still use
+in-memory throttling and unconditional session writes. Use a maintenance
+window, or keep one warm instance until every old instance is gone.
+
 ### Architectures
 
 - This machine (arm64) builds arm64 images by default — the
@@ -278,7 +321,10 @@ delete `server_setup.bin` from storage after adopting the split (the
 env override never reads it back). The data objects
 (`manifest.json` + `blobs/`) are end-to-end-encrypted payload — back
 them up as ordinary files/object replication; the server cannot read
-them and cannot regenerate them.
+them and cannot regenerate them. Also back up `sessions.json` if old
+login tokens should survive a restore, and `login-limiter.json` so a
+restore does not reset the online-guess budget. Both are derived
+operational state, not replacements for the credential pair.
 
 ### Wipe / password reset
 
@@ -288,8 +334,9 @@ access:
 
 1. stop the server;
 2. delete on the backend (files in `DATA_DIR`, objects in the bucket —
-   console/CLI, not the API): `credential.bin`, `sessions.json`, and
-   the encrypted payload — `manifest.json` and `blobs/`. The old
+   console/CLI, not the API): `credential.bin`, `sessions.json`,
+   `login-limiter.json`, and the encrypted payload — `manifest.json`
+   and `blobs/`. The old
    manifest and blobs are sealed under the PREVIOUS registration's
    export key: the fresh registration derives new keys (OPAQUE binds
    the export key to the new registration record, not to the

@@ -64,7 +64,11 @@ async fn build_rocket(cfg: config::Config) -> rocket::Rocket<rocket::Build> {
         )
         .register(
             "/",
-            catchers![error::unauthorized_catcher, error::forbidden_catcher],
+            catchers![
+                error::unauthorized_catcher,
+                error::forbidden_catcher,
+                error::throttled_catcher
+            ],
         )
 }
 

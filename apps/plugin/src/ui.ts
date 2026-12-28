@@ -43,6 +43,7 @@ function inform(message: string): void {
 
 /** The manual run's summary — the same phrasing M5's status bar will reuse. */
 export function syncReportMessage(report: RunReport): string {
+  if (report.loginRequired) return 'Sync stopped: session expired or revoked — log in again.';
   const parts: string[] = [];
   switch (report.outcome) {
     case 'committed':
@@ -214,6 +215,7 @@ export class RegisterModal extends Modal {
       .setName('Enrollment token')
       .setDesc('The server operator configured SYNC_REGISTRATION_TOKEN.')
       .addText((text) => {
+        text.inputEl.type = 'password';
         text.onChange((value) => {
           this.registrationToken = value;
         });

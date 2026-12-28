@@ -45,7 +45,7 @@ check "registry_password_when_building" {
 # ----------------------------------------------------------------------------
 # Object Storage: the server's S3 backend. With STORAGE_BACKEND=s3 the
 # container filesystem stays ephemeral - the bucket holds the OPAQUE
-# credential pair, sessions.json, manifest.json and blobs/.
+# credential pair, sessions.json, login-limiter.json, manifest.json and blobs/.
 # ----------------------------------------------------------------------------
 
 resource "scaleway_object_bucket" "data" {
@@ -144,10 +144,12 @@ resource "scaleway_container" "server" {
   protocol               = "http1"
   https_connections_only = true
 
-  # The server is a single-writer process by design: the fleet-quota epoch,
-  # the manifest CAS lock and the login throttle are per-process state
-  # (apps/server/src/store.rs). One warm instance, never more.
-  min_scale = 1
+  # The server is a single-writer process by design: the fleet-quota epoch
+  # and manifest CAS lock are per-process state (apps/server/src/store.rs).
+  # Sessions and the login throttle use persistent CAS state. Never run more
+  # than one instance. The default min_scale=0 permits cold starts; set
+  # container_min_scale=1 for a warm instance.
+  min_scale = var.container_min_scale
   max_scale = 1
 
   cpu_limit          = var.container_cpu_milli
@@ -185,6 +187,19 @@ resource "scaleway_container" "server" {
   )
 
   # GET / answers 200 with a JSON identity document - the app's placeholder route.
+  # Startup gets six minutes for S3 initialization during a cold start: the
+  # app only answers after AppState::init succeeds, which gives up by itself
+  # after four (STARTUP_DEADLINE in src/state.rs).
+  startup_probe {
+    http {
+      path = "/"
+    }
+    failure_threshold = 36
+    interval          = "10s"
+    timeout           = "5s"
+  }
+
+  # Once started, a hung server is declared failed after about 90 seconds.
   liveness_probe {
     http {
       path = "/"
@@ -223,7 +238,7 @@ resource "scaleway_cockpit_alert_manager" "main" {
   preconfigured_alert_ids = [
     for a in data.scaleway_cockpit_preconfigured_alert.containers.alerts :
     a.preconfigured_rule_id
-    if contains(lower(a.product_name), "container") || contains(lower(a.product_family), "container")
+    if strcontains(lower(a.product_name), "container") || strcontains(lower(a.product_family), "container")
   ]
 
   dynamic "contact_points" {
@@ -241,5 +256,15 @@ resource "scaleway_cockpit_token" "reader" {
   scopes {
     query_metrics = true
     query_logs    = true
+    query_traces  = false
+    # Keep the token read-only (README: "a read-only token for querying
+    # metrics/logs"). The plan showed write_logs/write_metrics defaulting
+    # to true although unset here - pin every scope explicitly.
+    write_logs           = false
+    write_metrics        = false
+    write_traces         = false
+    setup_alerts         = false
+    setup_logs_rules     = false
+    setup_metrics_rules  = false
   }
 }

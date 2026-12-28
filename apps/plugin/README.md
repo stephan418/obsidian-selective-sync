@@ -59,6 +59,47 @@ headers or bodies, so no tokens) is logged to two sinks:
   out. It is flushed a couple of seconds after activity and on unload, so it
   is recoverable after a restart — attach it when reporting a sync problem.
 
+## Cold starts and retries
+
+The plugin is designed to tolerate a server that scales to zero, within
+bounded limits:
+
+- Data requests get up to three total attempts for network errors, HTTP 408,
+  429, and 5xx responses, with capped exponential backoff. A valid
+  `Retry-After` delta-seconds or HTTP-date value is honored up to the
+  automatic-retry cap (30 seconds by default). A longer server-directed wait
+  is returned as a visible error without sleeping or retrying early; malformed
+  values are ignored. A 30-second watchdog prevents a stalled request from wedging the single-flight sync
+  engine. Blob transfers get extra time on top, budgeted at 128 KiB/s: uploads
+  by their actual size, downloads for a 25 MiB file. Desktop also drops a
+  connection after 30 seconds without any progress. Desktop Node and `fetch` transports cancel the underlying request
+  through an `AbortSignal` when the watchdog fires.
+- Login and registration use a 120-second watchdog for cold starts. Login
+  restarts the **whole** OPAQUE handshake from KE1 after a lost `bad-handle`
+  or transient 5xx, up to four total attempts. It never blindly replays the
+  one-shot KE3 message. Network failures are surfaced rather than retried:
+  KE1 may already have reached the server and consumed login budget. Wrong
+  passwords and throttling are also surfaced immediately.
+- Manifest `409 stale-base` responses re-pull and re-merge up to five times;
+  missing referenced blobs restart a run up to three times. Failed files keep
+  their previous snapshot truth rather than being marked as synced.
+- A `401` during sync clears the dead session, shows **login needed**, and
+  stops automatic polls. Automatic re-login is intentionally not attempted:
+  the password is never persisted. Log in again explicitly. A failed explicit
+  relogin keeps an already-live session and its persisted credentials; only
+  an actual `401` or explicit logout clears them.
+
+A cold start can still cause a visible delay or a failed attempt, especially
+if it outlasts the timeout or consumes the login budget. If a login-finish
+response is lost after the server minted a token, that orphaned token expires
+with the normal session TTL; retrying starts a new handshake rather than
+replaying KE3. Obsidian's `requestUrl` transport (including mobile and the
+desktop fallback) has no cancellation handle: after the watchdog fires, the
+abandoned request can finish in the background and a retry can overlap it.
+The retried data routes are idempotent or CAS-protected, and one-shot auth
+routes opt out of transport retries; hosts with cancellation avoid this
+overlap.
+
 ## Security posture
 
 - The password exists only inside a login handshake; it is never written
@@ -150,7 +191,7 @@ both sides and re-uploads from the vaults, as a fresh fleet from v1:
    untouched and stay exactly where they are.
 2. On the server: stop it, then delete from its data directory
    (`./data` by default) `credential.bin`, `sessions.json`,
-   `manifest.json`, and `blobs/` — the old blobs are unopenable junk
+   `login-limiter.json`, `manifest.json`, and `blobs/` — the old blobs are unopenable junk
    now, and leaving them in place only pins storage the recovery epoch
    would shield forever. Start the server and reissue an enrollment
    token.

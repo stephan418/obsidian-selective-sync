@@ -103,6 +103,13 @@ impl ApiError {
         }
     }
 
+    /// Startup only: a failure that needs operator action, so the startup
+    /// loop must not retry it.
+    pub fn misconfigured(detail: &str) -> ApiError {
+        eprintln!("configuration error: {detail}");
+        ApiError::simple(Status::InternalServerError, "misconfigured")
+    }
+
     pub fn internal(detail: &str) -> ApiError {
         eprintln!("internal error: {detail}");
         ApiError::simple(Status::InternalServerError, "internal")
@@ -151,4 +158,11 @@ pub fn unauthorized_catcher() -> ApiError {
 #[rocket::catch(403)]
 pub fn forbidden_catcher() -> ApiError {
     ApiError::bad_registration_token()
+}
+
+/// Session-storage saturation uses a fixed short retry because the permit is
+/// released as soon as the active read or write completes.
+#[rocket::catch(429)]
+pub fn throttled_catcher() -> ApiError {
+    ApiError::throttled(1)
 }

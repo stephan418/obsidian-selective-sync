@@ -2,6 +2,7 @@ import { client, ready } from '@serenity-kit/opaque';
 
 import { b64Decode, b64Encode, b64UrlEncode } from './crypto';
 import { ApiClient, ApiFailureError, normalizeServerUrl } from './http';
+import type { RetryOptions } from './http';
 
 // The OPAQUE client (plan §4). Identities are bound into the handshake once
 // — here — and never resolved per call: client = the configured username,
@@ -166,17 +167,38 @@ export function diagnoseRegistrationLogin(e: unknown, bound: Identifiers): unkno
   return e;
 }
 
+function isRetryableAuthError(error: unknown): boolean {
+  if (!(error instanceof AuthError)) return false;
+  const failure = error.failure;
+  // A network failure is ambiguous: KE1 may have reached the server and
+  // consumed its GCRA budget even though the response was lost. Retrying it
+  // can throttle the user out during a cold start, so surface it instead.
+  return (
+    failure.kind === 'unexpected' &&
+    (failure.code === 'bad-handle' || failure.status === 408 || failure.status >= 500)
+  );
+}
+
 export class OpaqueAuth {
   private readonly identifiers: Identifiers;
+  private readonly maxAttempts: number;
+  private readonly baseDelayMs: number;
+  private readonly maxDelayMs: number;
+  private readonly sleep: (milliseconds: number) => Promise<void>;
 
   constructor(
     private readonly api: ApiClient,
     cfg: AuthConfig,
+    options: RetryOptions = {},
   ) {
     this.identifiers = {
       client: cfg.username,
       server: normalizeServerUrl(cfg.serverUrl),
     };
+    this.maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? 4));
+    this.baseDelayMs = Math.max(0, options.baseDelayMs ?? 500);
+    this.maxDelayMs = Math.max(this.baseDelayMs, options.maxDelayMs ?? 5000);
+    this.sleep = options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
   }
 
   /**
@@ -215,22 +237,30 @@ export class OpaqueAuth {
   }
 
   /**
-   * The three-message login. `bad-handle` (the handshake state expired or
-   * was consumed) restarts from KE1 exactly once — the server's GCRA
-   * charges the fresh attempt.
+   * The three-message login. A lost handle or transient 5xx restarts the
+   * whole handshake from KE1, never an in-place KE3 replay. Network failures
+   * are surfaced because the request may already have consumed the server's
+   * login budget. Attempts are bounded because every fresh KE1 charges the
+   * server's GCRA. Wrong passwords, registration errors, and throttling are
+   * surfaced rather than retried automatically.
    */
   async login(password: string): Promise<AuthSession> {
     await ready;
-    for (let attempt = 0; ; attempt++) {
+    for (let attempt = 0; attempt < this.maxAttempts; attempt++) {
       try {
         return await this.loginAttempt(password);
       } catch (e) {
-        if (attempt === 0 && e instanceof AuthError && e.failure.kind === 'unexpected' && e.failure.code === 'bad-handle') {
-          continue;
+        if (attempt + 1 >= this.maxAttempts || !isRetryableAuthError(e)) {
+          throw e;
         }
-        throw e;
+        await this.sleep(this.retryDelay(attempt));
       }
     }
+    throw new AuthError({ kind: 'unexpected', status: 0, code: 'login-retry-exhausted' });
+  }
+
+  private retryDelay(attempt: number): number {
+    return Math.min(this.maxDelayMs, this.baseDelayMs * 2 ** attempt);
   }
 
   private async loginAttempt(password: string): Promise<AuthSession> {

@@ -118,3 +118,54 @@ run "maximum_prefix_produces_valid_bucket_name" {
     error_message = "A maximum-length prefix must produce a valid S3 bucket name of at most 63 characters."
   }
 }
+
+run "scale_to_zero_is_default_and_single_writer" {
+  command = plan
+
+  assert {
+    condition = alltrue([
+      scaleway_container.server.min_scale == 0,
+      scaleway_container.server.max_scale == 1,
+    ])
+    error_message = "The default must permit scale-to-zero while retaining exactly one maximum writer."
+  }
+}
+
+run "warm_instance_remains_available_as_an_opt_in" {
+  command = plan
+
+  variables {
+    container_min_scale = 1
+  }
+
+  assert {
+    condition = alltrue([
+      scaleway_container.server.min_scale == 1,
+      scaleway_container.server.max_scale == 1,
+    ])
+    error_message = "A warm instance must be opt-in and must never increase max_scale."
+  }
+}
+
+run "invalid_min_scale_is_rejected" {
+  command = plan
+
+  variables {
+    container_min_scale = 2
+  }
+
+  expect_failures = [var.container_min_scale]
+}
+
+run "startup_budget_does_not_slow_hang_detection" {
+  command = plan
+
+  assert {
+    condition = alltrue([
+      scaleway_container.server.startup_probe[0].failure_threshold == 36,
+      scaleway_container.server.startup_probe[0].interval == "10s",
+      scaleway_container.server.liveness_probe[0].failure_threshold == 3,
+    ])
+    error_message = "The cold-start budget belongs to the startup probe; liveness must stay tight."
+  }
+}

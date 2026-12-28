@@ -127,7 +127,7 @@ variable "quota_bytes" {
 }
 
 variable "session_ttl_days" {
-  description = "SESSION_TTL_DAYS: bearer token lifetime (server default 30)."
+  description = "SESSION_TTL_DAYS: bearer token lifetime (server default 30). Must be positive and within the server's checked expiry-arithmetic range."
   type        = number
   default     = 30
 
@@ -151,6 +151,17 @@ variable "alert_email" {
 }
 
 # --- Container sizing ------------------------------------------------------------
+
+variable "container_min_scale" {
+  description = "Minimum number of container instances. 0 (the default) allows scale-to-zero and cold starts; 1 keeps one warm instance. max_scale is always 1 to preserve the single-writer model."
+  type        = number
+  default     = 0
+
+  validation {
+    condition     = contains([0, 1], var.container_min_scale)
+    error_message = "container_min_scale must be 0 (scale-to-zero) or 1 (one warm instance); max_scale is fixed at 1."
+  }
+}
 
 variable "container_cpu_milli" {
   description = "mCPU per container instance (Scaleway range 70-6000; default offering is 1000)."

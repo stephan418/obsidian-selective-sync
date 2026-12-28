@@ -49,15 +49,23 @@ SELECTIVE_SYNC_LIVE_REGISTRATION_TOKEN=plugin-live-registration-token \
 '''
 
 [tasks.install]
-description = "Install the plugin into an Obsidian vault"
+description = "Install the plugin into an Obsidian vault (pass the vault folder path, e.g. mise run install ~/Vaults/Notes)"
 depends = ["build"]
 usage = '''
-arg "<vault>" help="Path to the Obsidian vault"
+arg "<vault>" help="Path to the Obsidian vault folder (not an obsidian:// URL)"
 '''
 run = """
 set -eu
-dest="${usage_vault?}/.obsidian/plugins/selective-sync"
+vault="${usage_vault?}"
+case "$vault" in
+  *://*) echo "refusing: '$vault' is a URL - give the vault FOLDER path instead (e.g. ~/Vaults/Notes)" >&2; exit 1 ;;
+esac
+if [ ! -d "$vault" ]; then
+  echo "refusing: '$vault' is not an existing folder - a typo would otherwise install into a freshly conjured empty tree" >&2
+  exit 1
+fi
+dest="$vault/.obsidian/plugins/selective-sync"
 mkdir -p "$dest"
 cp manifest.json main.js "$dest"
-echo "installed to $dest"
+echo "installed into $dest"
 """

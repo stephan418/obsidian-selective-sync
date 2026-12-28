@@ -180,6 +180,7 @@ export class FetchTransport implements Transport {
       headers: req.headers,
       body: req.body,
       redirect: 'manual',
+      signal: req.signal,
     });
     if (REDIRECT_STATUSES.has(res.status)) {
       throw new TransportRedirectedError(res.status, res.headers.get('location'));

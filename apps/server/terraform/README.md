@@ -4,8 +4,8 @@ Terraform creates a dedicated Scaleway project named after `name_prefix` and
 deploys the server into it as a Serverless Container backed by an Object Storage
 bucket (the `STORAGE_BACKEND=s3` mode - the container filesystem is ephemeral,
 so the bucket holds everything: the OPAQUE
-`server_setup.bin` + `credential.bin` pair, `sessions.json`, `manifest.json`
-and `blobs/`).
+`server_setup.bin` + `credential.bin` pair, `sessions.json`,
+`login-limiter.json`, `manifest.json` and `blobs/`).
 
 Provisioned resources:
 
@@ -15,10 +15,10 @@ Provisioned resources:
   (objects read/write/delete + bucket listing, project-scoped)
 - `scaleway_registry_namespace` + `docker_image` / `docker_registry_image` -
   the image, built locally as `linux/amd64` (Scaleway runs amd64 only) and pushed
-- `scaleway_container_namespace` + `scaleway_container` - one always-on
-  instance (`min_scale = max_scale = 1`; the app is a single-writer process by
-  design - see `src/store.rs`), `PORT` injected by Scaleway, TLS terminated
-  at the public endpoint
+- `scaleway_container_namespace` + `scaleway_container` - a single-writer
+  container (`max_scale = 1`). `container_min_scale` defaults to `0` for
+  scale-to-zero; set it to `1` to keep one warm instance. `PORT` is injected
+  by Scaleway and TLS terminates at the public endpoint
 - `scaleway_cockpit_alert_manager` + `scaleway_cockpit_token` - Cockpit
   observability for the project (see "Observability (Cockpit)" below)
 
@@ -198,10 +198,38 @@ stack deliberately creates neither.
   long password (it anchors the keys under a pair leak), scope the
   bucket's IAM to the container, and treat bucket backups/replicas as
   key material, not as ordinary file data.
+- **Scale-to-zero and cold starts.** `container_min_scale` defaults to `0`;
+  set it to `1` to keep a warm instance. The first request after idle pays
+  image-pull and S3 initialization latency. Startup retries transient
+  failures up to seven times with exponential backoff capped at 30 seconds,
+  shutdown has 30 seconds of grace plus 5 seconds of mercy, and the startup
+  probe allows six minutes; the liveness probe then declares a hung
+  server failed after about 90 seconds. Sessions and the login limiter persist with
+  conditional writes; OPAQUE handles remain ephemeral and the plugin restarts
+  a lost handshake a bounded number of times.
+- **Rollout requires version consistency.** Do not run old and new server
+  versions together: older versions use in-memory throttling and
+  unconditional session writes. Use a maintenance window, or temporarily set
+  `container_min_scale = 1` until every old instance is gone, then apply `0`.
+  Rollback is the same variable change; no data migration is required.
 - **No horizontal scaling.** `max_scale = 1` is a correctness constraint of the
-  app (per-process locks), not a cost choice. Redeploys may briefly overlap
-  instances - S3 conditionals keep the CAS-safe paths correct, but avoid
-  registering or uploading during a redeploy.
+  app (the fleet-quota lock is per-process), not a cost choice. Redeploys may
+  briefly overlap instances - S3 conditionals keep individual session/limiter
+  CAS transactions correct, but the quota check can race across writers and
+  the absolute-time GCRA limiter assumes synchronized clocks. Avoid all login
+  and sync traffic during a redeploy; use the maintenance window above and
+  monitor bucket size.
+- **Login-throttle availability.** The login budget is deliberately global
+  and durable to resist distributed password guessing. Sustained unauthorized
+  traffic can therefore keep the owner throttled across restarts. Operator
+  recovery is to stop the server and remove only `login-limiter.json`; on
+  untrusted networks, prefer VPN/IP allowlisting or reverse-proxy rate limits.
+- **Idle polls affect savings.** An open plugin with a live session and
+  auto-sync enabled polls about every five minutes, which can keep the
+  container warm. The configured 30-second liveness probe is another possible
+  source of activity; verify Scaleway's current probe/scale-to-zero semantics
+  before assuming idle savings. Scale-to-zero saves the most when all devices
+  are quiet beyond Scaleway's idle window.
 - **Request bodies through the edge.** Scaleway documents no request-body cap
   for containers; the app defaults to `MAX_FILE_BYTES` = 25 MiB. If large
   file PUTs fail before reaching the app, lower `max_file_bytes`.
@@ -214,5 +242,9 @@ stack deliberately creates neither.
   The project's `delete_with_resources` is false, so project deletion also
   refuses to cascade-delete resources left in it.
 
-Rough cost: one always-on 500 mvCPU / 512 MiB instance, billed per second of
-activity - on the order of a few EUR/month at defaults.
+Rough cost: the default 500 mvCPU / 512 MiB container is billed for active
+instance time when `container_min_scale = 0`, plus Object Storage and
+Registry usage. Setting `container_min_scale = 1` bills one instance
+continuously, including idle time. Request volume, cold starts, and the
+plugin's five-minute polls determine the actual total; check the current
+billing consumption rather than relying on a fixed monthly estimate.

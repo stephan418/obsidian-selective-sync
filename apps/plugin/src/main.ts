@@ -7,6 +7,8 @@ import type { Bytes } from './crypto';
 import { RunReport, SyncApi, SyncEngine } from './engine';
 import {
   ApiClient,
+  COLD_START_REQUEST_TIMEOUT_MS,
+  DEFAULT_REQUEST_TIMEOUT_MS,
   REDIRECT_STATUSES,
   Transport,
   TransportRedirectedError,
@@ -58,6 +60,10 @@ const UNPINNED_API: SyncApi = {
 /** Obsidian's `requestUrl`: CORS-free, but the host's response shape. */
 class RequestUrlTransport implements Transport {
   async request(req: TransportRequest): Promise<TransportResponse> {
+    // Obsidian's requestUrl has no abort handle. Refuse an already-aborted
+    // request, but an in-flight one cannot be cancelled on this host; the
+    // ApiClient watchdog still stops awaiting it (see README cold starts).
+    if (req.signal?.aborted) throw new Error('request aborted');
     const res = await requestUrl({
       url: req.url,
       method: req.method,
@@ -114,8 +120,23 @@ class NodeHttpTransport implements Transport {
         res.on('end', () => {
           resolve({ status, headers, text: Buffer.concat(chunks).toString('utf8') });
         });
+        res.on('error', reject);
       });
+      const onAbort = () => r.destroy(new Error('request aborted'));
+      const cleanup = () => req.signal?.removeEventListener('abort', onAbort);
       r.on('error', (e: Error) => reject(e));
+      r.on('close', cleanup);
+      if (req.signal?.aborted) {
+        onAbort();
+        return;
+      }
+      req.signal?.addEventListener('abort', onAbort, { once: true });
+      const timeoutMs = req.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+      if (timeoutMs > 0) {
+        r.setTimeout(timeoutMs, () => {
+          r.destroy(new Error(`request timed out after ${timeoutMs}ms`));
+        });
+      }
       if (req.body !== undefined) {
         r.write(req.body);
       }
@@ -489,11 +510,33 @@ export default class SelectiveSyncPlugin extends Plugin {
     // in with. §13.39 pins the same launch's HISTORY slice: the run
     // lives inside `historyFor(issuer)`, so a snapshot decided on another
     // server never adjudicates against this one's manifest.
+    const token = this.session.token;
     const report: RunReport = await this.engine.run(
-      { token: this.session.token, keys: this.keys },
+      { token, keys: this.keys },
       new ApiClient(this.transport, issuer, this.logger),
       this.store.historyFor(issuer),
     );
+    if (report.loginRequired) {
+      if (this.session?.token !== token) {
+        // The 401 condemns the token this run was pinned to, not whatever
+        // session is live now: a login (or logout) landed mid-run.
+        if (source === 'manual' && this.session !== null) {
+          new Notice('That sync was still using your previous session — sync again.', 10_000);
+        }
+        return;
+      }
+      // Do not leave a dead bearer token firing every five minutes. The
+      // password is deliberately not persisted, so recovery is an explicit
+      // user login rather than an automatic credential prompt loop. The
+      // auth epoch stays put: a login already in flight must still land.
+      this.session = null;
+      this.keys = null;
+      await this.store.clearSession();
+      if (this.session !== null) return; // a login landed during the save
+      this.setSyncStatus('login needed');
+      new Notice('Session expired or revoked — log in again.', 10_000);
+      return;
+    }
     this.setSyncStatus(this.statusText(report));
     if (source === 'manual') {
       new Notice(syncReportMessage(report), 10_000);
@@ -508,6 +551,7 @@ export default class SelectiveSyncPlugin extends Plugin {
   }
 
   private statusText(report: RunReport): string {
+    if (report.loginRequired) return 'login needed';
     switch (report.outcome) {
       case 'committed':
         return `synced · v${report.version}`;
@@ -575,7 +619,9 @@ export default class SelectiveSyncPlugin extends Plugin {
    */
   private authService(): OpaqueAuth {
     const { serverUrl, username } = this.store.settings;
-    return new OpaqueAuth(new ApiClient(this.transport, serverUrl, this.logger), {
+    return new OpaqueAuth(new ApiClient(this.transport, serverUrl, this.logger, {
+      timeoutMs: COLD_START_REQUEST_TIMEOUT_MS,
+    }), {
       username,
       serverUrl,
     });
@@ -660,8 +706,10 @@ export default class SelectiveSyncPlugin extends Plugin {
       }
       new Notice('Logged in.', 5_000);
     } catch (e) {
-      this.session = null;
-      this.keys = null;
+      // A failed relogin does not invalidate a session that was already
+      // live (and may have been replaced by a concurrent successful login).
+      // Actual 401 responses and explicit logout clear both live and at-rest
+      // credentials; a wrong password or cold-start failure does not.
       this.noticeFailure(e);
     }
   }
